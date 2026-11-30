@@ -46,6 +46,21 @@
   - 同じ決まり(`winpython\` と `src\` が並ぶ)を守るプロジェクトどうしなら、`.pth` は共通で使える。
   - 対象プロジェクトは `[build-system]` を持ち、自分のコードが `src\` にあることを前提にする。
 - 起動用の .bat は作らない。起動方法は、利用者が搬入先で用意する。
+
+### 対象プロジェクトの dist-info(issue #37)
+
+- 自分のコードはインストールしないが、dist-info だけは WinPython の `site-packages` に置く。`importlib.metadata.version("<name>")` で自分の版を読むのは標準のやり方で、dist-info がないと `PackageNotFoundError` になるため(PyInstaller の `copy_metadata` も同じ)。対象プロジェクトの側で避けさせることはしない。
+- dist-info は、`uv build --wheel` で作った wheel から取り出す。版の求め方(動的な版を含む)や METADATA の作り方を、ビルドバックエンドに任せるため。
+- wheel をまるごとは入れない。`site-packages` のパッケージが `.pth` の `src\` より先に読まれ、搬入先でソースを直しても効かなくなるため。
+- installer が uv でも pip でも入れる(利用者が決定)。問題は installer によらず起きるため。
+- 以下は、利用者が一任し、提案した案を採った。
+  - wheel の dist-info のファイルは、そのまま置く。`entry_points.txt` も残す。プラグインの登録など、entry points で互いを見つける仕組みを効かせるため。console_scripts の exe は作らない。
+  - `RECORD` は作り直し、置いた dist-info のファイルだけを並べる。wheel の `RECORD` には置かないパッケージのファイルも載っており、実際の中身と合わないため。消すことはしない(仕様で必須。`importlib.metadata.files()` や `pip uninstall` が使う)。wheel の `RECORD` の署名(`RECORD.jws`、`RECORD.p7s`)は、作り直した `RECORD` と合わないので置かない。
+  - `INSTALLER` は `odekake-winpython` にする。普通のインストールではないことを示すため。
+  - wheel は、ZIP に入れるファイルを `.build\work\wheel-source\` にコピーし、そこでビルドする。対象プロジェクトのルートでビルドすると、setuptools が `build\` と `*.egg-info` を対象プロジェクトに書くため(「対象プロジェクトには何も書かない」に反する)。ZIP に入れる中身と同じものから版が決まる利点もある。stage のフォルダでビルドしないのは、`src\` にできる egg-info が動作確認のときに `.pth` 経由で見えてしまうため。
+  - `--python` に WinPython の `python.exe` を渡す。ビルド環境のために別の Python を探したりダウンロードしたりしないため。
+- 搬入先で `VERSION` を書き換えても、dist-info の版は ZIP を作ったときのまま。この制限は認める(README に書いた)。
+- 動作確認では、dist-info の版が ZIP 名の版と違えば警告にとどめる。バックエンドが版を正規化する(`1.0-RC1` → `1.0rc1` など)と、正しくても文字列が一致しないため。依存を増やさない決まりなので、`packaging` で正規化して比べることはしない。
 - 外側 ZIP の SHA-256 は、ファイルにして入れない。持ち出し申請の対象を1ファイルに保つため(ZIP 自身のハッシュを ZIP に入れることは、原理的にもできない)。画面・ポップアップ・ログに、`Get-FileHash` と同じ大文字の16進で出す。搬入先で `Get-FileHash` と照合するため。
 - 各ファイルのハッシュ一覧(SHA256SUMS)も入れない。
 - WinPython の中のファイルは、役割の分からないものは消さない。
@@ -228,6 +243,15 @@
 - `uv export` は既定でハッシュを出す。PyPI の依存だけなら、ハッシュ付きのまま pip に渡して入る。
 - uv モードで入れたパッケージの `INSTALLER` は `uv`。搬入先の pip(26.2.1)で `pip uninstall` できた。
 - uv モードの成果物でも、元の WinPython の `site-packages` 直下の項目はすべて残った。対象プロジェクトには何も作られなかった。
+
+### 対象プロジェクトの dist-info(uv 0.11.16、WinPython 3.13.15 dot、2026-12-01 確認)
+
+- dist-info を入れる前は、ddviz(hatchling、版はルートの `VERSION` から読む動的な版)の ZIP を展開すると、`importlib.metadata.version("ddviz")` が `PackageNotFoundError` になった。PyInstaller の spec の `copy_metadata("ddviz")` も同じ例外で失敗し、exe を作れなかった。
+- dist-info を入れた後は、どちらも通った。PyInstaller の exe の `_internal\` に `ddviz-0.1.9.dist-info` が入った。
+- `uv build --wheel` は、ビルド依存(hatchling)を一時的な環境に入れる。WinPython の `site-packages` には入らなかった。
+- hatchling は、ビルドしたフォルダに何も書かなかった。setuptools は、ビルドしたフォルダに `build\` と `src\<name>.egg-info\` を書いた。
+- dist-info を置くと、動作確認の `pip check` が、対象プロジェクトの `Requires-Dist` も確かめるようになる(ddviz で通った)。
+- 作り直した `RECORD` のまま、搬入先の pip で `pip uninstall ddviz` を実行すると、dist-info だけが消え、`src\` は残った。
 
 ### tar.exe と 7z(Windows 11 26200、bsdtar 3.8.8 / libarchive 3.8.8、2026-10-06 確認)
 

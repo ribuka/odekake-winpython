@@ -339,6 +339,8 @@ def test_build_scans_after_cleanup_before_done(monkeypatch, tmp_path, logs, enab
         (runtime / "python.exe").touch()
 
     monkeypatch.setattr(build.winpython, "expand_winpython", expand)
+    monkeypatch.setattr(build.distinfo, "build_wheel", lambda *a: "sample.whl")
+    monkeypatch.setattr(build.distinfo, "install_dist_info", lambda *a: None)
     calls = []
 
     def preflight():

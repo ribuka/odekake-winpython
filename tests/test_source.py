@@ -233,20 +233,36 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(
     monkeypatch.setattr(log, "open_log_file", lambda *args: None)
     original_run = log.run
     uv_roots = []
+    wheel_sources = []
 
     def run(command, args, **kwargs):
+        from pathlib import Path
+
         if command == "git":
             return original_run(command, args, **kwargs)
         if command == "uv":
             if args == ["--version"]:
                 return "uv test"
+            if args[0] == "build":
+                source_dir = Path(args[args.index("--directory") + 1])
+                wheel_sources.append(
+                    sorted(
+                        p.relative_to(source_dir).as_posix()
+                        for p in source_dir.rglob("*")
+                        if p.is_file()
+                    )
+                )
+                out_dir = Path(args[args.index("--out-dir") + 1])
+                with zipfile.ZipFile(out_dir / "sample-1.0-py3-none-any.whl", "w") as w:
+                    w.writestr("sample-1.0.dist-info/METADATA", "Version: 1.0\n")
+                return ""
             uv_roots.append(args[args.index("--project") + 1])
             if args[0] == "export":
-                from pathlib import Path
-
                 Path(args[args.index("--output-file") + 1]).write_text(
                     "", encoding="utf-8"
                 )
+        if "import importlib.metadata" in args[-1]:
+            return "1.0\n"
         return ""
 
     monkeypatch.setattr(log, "run", run)
@@ -282,6 +298,15 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(
         assert archive.read("code.py") == b"committed\n"
         assert "extra" not in archive.namelist()
         assert "hidden" not in archive.namelist()
+        # The wheel is built from a copy of the files in the ZIP, not in the target project
+        assert wheel_sources == [
+            sorted(name for name in archive.namelist() if name != "winpython.zip")
+        ]
+        with archive.open("winpython.zip") as inner, zipfile.ZipFile(inner) as wp:
+            assert "python/Lib/site-packages/sample-1.0.dist-info/METADATA" in (
+                wp.namelist()
+            )
+    assert not any("differs" in message for message in logs)
     assert f"Source: {mode}" in build.result_text
     if mode == "remote":
         assert "origin/main" in build.result_text

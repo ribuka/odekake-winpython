@@ -18,6 +18,7 @@ Python の実行環境には WinPython(dot 版)を使い、依存ライブラリ
 - git リポジトリである
 - 作業ツリーから作る場合は、未コミットの変更や未 add のファイルがないこと(gitignore の対象は除く)
 - 自分のコードが `src\` の下にある(`[build-system]` を持つ構成)
+- `uv build --wheel` で wheel を作れる(ZIP に入れるファイルだけで作れること。下の「プロジェクトのメタデータ(dist-info)」を参照)
 - `build_offline.py` の `WINPYTHON_TABLE` に載っている版(現在は 3.12 / 3.13 / 3.14 など)を使う(`.python-version` などで指定)。ほかの版は URL と SHA-256 を追加すれば使える
 
 ## 使い方
@@ -233,6 +234,17 @@ ZIP が壊れていないか確かめるには、持ち出し先で次を実行�
 ```powershell
 Get-FileHash .\myproject-1.0.0_20261006T120000.zip -Algorithm SHA256
 ```
+
+## プロジェクトのメタデータ(dist-info)
+
+自分のコードはインストールしませんが、`importlib.metadata.version("<name>")` などで自分の版を読めるように、プロジェクトの dist-info だけを `winpython\python\Lib\site-packages\` に入れます。PyInstaller の `copy_metadata("<name>")` も使えます。
+
+- ZIP を作るときに、ZIP に入れるファイルを作業用フォルダにコピーし、`uv build --wheel` で wheel を作って、その dist-info だけを取り出します。対象プロジェクトのフォルダには何も書きません。
+  - export-ignore や `--exclude` で除いたファイルがビルドに要る場合(`readme` に指定したファイルなど)は、エラーで止まります。
+  - ビルドに要るパッケージ(hatchling など)は、ZIP を作る PC でだけ使います。WinPython には入らず、持ち出し先でも要りません。
+- dist-info の版は、ZIP を作ったときのものです。**持ち出し先で `VERSION` などを書き換えても、dist-info の版は変わりません**。版を変えるときは、ZIP を作り直してください。
+- `RECORD` には dist-info のファイルだけが載っています。`pip uninstall <name>` で消えるのは dist-info だけで、`src\` には触れません。
+- `[project.scripts]` の exe(`Scripts\<name>.exe`)は作りません。
 
 ## テスト(このリポジトリを修正する人向け)
 
