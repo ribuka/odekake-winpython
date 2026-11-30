@@ -16,6 +16,7 @@ import traceback
 
 from odekake import (
     BuildError,
+    distinfo,
     gui,
     log,
     project,
@@ -430,10 +431,26 @@ class Build:
                 ],
             )
 
-        pth_path = os.path.join(wp_dir, "python", "Lib", "site-packages", PTH_FILE_NAME)
+        site_packages = os.path.join(wp_dir, "python", "Lib", "site-packages")
+        pth_path = os.path.join(site_packages, PTH_FILE_NAME)
         with open(pth_path, "w", encoding="utf-8", newline="") as f:
             f.write(PTH_CONTENT + "\r\n")
         log.write_log(f"Created {PTH_FILE_NAME}: {PTH_CONTENT}")
+
+        # --- Project metadata ---
+        # Only the dist-info of the project's wheel is placed, so that importlib.metadata finds the project
+        # while its code is still read from src\ (see docs/spec.md). The wheel is built from a copy of the
+        # collected files, because some build backends write into the folder they build.
+        log.write_step("Placing the project metadata (dist-info)")
+        wheel_source = os.path.join(WORK_DIR, "wheel-source")
+        for rel in files:
+            dst = os.path.join(wheel_source, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(os.path.join(stage_dir, rel), dst)
+        wheel = distinfo.build_wheel(
+            wheel_source, os.path.join(WORK_DIR, "wheel"), python
+        )
+        distinfo.install_dist_info(wheel, site_packages)
 
         # --- Verification ---
         log.write_step("Verifying")
@@ -452,6 +469,24 @@ class Build:
                 f"import {import_name}; print('import OK:', {import_name}.__file__)",
             ],
         )
+        metadata_version = log.run(
+            python,
+            [
+                "-I",
+                "-X",
+                "utf8",
+                "-c",
+                f"import importlib.metadata as m; print(m.version({py['name']!r}))",
+            ],
+            capture=True,
+        ).strip()
+        log.write_log(f"Version in the project metadata: {metadata_version}")
+        if metadata_version != version:
+            # The build backend may normalize the version (such as 1.0-RC1 -> 1.0rc1)
+            log.write_log(
+                f"The version in the project metadata differs from the version in the ZIP name: {version}",
+                color="yellow",
+            )
 
         # --- Prune ---
         if cfg["prune_winpython"]:
