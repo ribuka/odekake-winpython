@@ -1,4 +1,4 @@
-# odekake-winpython
+# <img src="docs/icon.svg" alt="" width="40" align="top"> odekake-winpython
 
 uv プロジェクトを、インターネットにつながらない Windows PC へ持ち出すための ZIP にするスクリプトです。
 Python の実行環境には WinPython(dot 版)を使い、依存ライブラリを入れた状態で同梱します。
