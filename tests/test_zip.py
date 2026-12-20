@@ -1,4 +1,4 @@
-"""Tests for odekake/zip.py."""
+"""Tests for src/odekake/zip.py."""
 
 import os
 import subprocess

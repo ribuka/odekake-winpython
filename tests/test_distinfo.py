@@ -1,4 +1,4 @@
-"""Tests for odekake/distinfo.py. Wheels are created with zipfile; uv build is not run (it needs the network)."""
+"""Tests for src/odekake/distinfo.py. Wheels are created with zipfile; uv build is not run (it needs the network)."""
 
 import base64
 import csv

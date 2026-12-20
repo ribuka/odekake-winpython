@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from build_offline import Build, parse_arguments
 from odekake import BuildError, scan
+from odekake.cli import Build, parse_arguments
 
 FOLDER = r"C:\Temp\scan-日本語"
 SCAN_ID = "{12345678-1234-1234-1234-123456789abc}"
@@ -300,7 +300,7 @@ def test_virus_scan_boolean_arguments():
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_build_scans_after_cleanup_before_done(monkeypatch, tmp_path, logs, enabled):
-    import build_offline as build
+    from odekake import cli as build
 
     root = tmp_path / "project"
     root.mkdir()

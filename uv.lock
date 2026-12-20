@@ -35,8 +35,7 @@ wheels = [
 
 [[package]]
 name = "odekake-winpython"
-version = "0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "loguru" },
 ]
