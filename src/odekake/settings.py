@@ -52,7 +52,41 @@ def _assert_choice(
         )
 
 
-def read_settings_file(  # noqa: C901, PLR0912
+def _assert_known_key(
+    key: str, setting_types: Mapping[str, SettingType], path: str
+) -> None:
+    """Rejects a key that is not a setting. Case-sensitive."""
+    if key not in setting_types:
+        raise BuildError(
+            f"Unknown key '{key}' in the settings file: {path}\nValid keys: {', '.join(setting_types)}"
+        )
+
+
+def _assert_array(key: str, value: object, path: str) -> None:
+    """Validates an array of strings from a settings file."""
+    if not isinstance(value, list):
+        raise BuildError(
+            f"Setting '{key}' must be an array of strings ([\"...\"]): {path}"
+        )
+    if not all(isinstance(item, str) for item in value):
+        raise BuildError(f"The items of setting '{key}' must be strings: {path}")
+
+
+def _assert_value_type(key: str, value: object, kind: SettingType, path: str) -> None:
+    """Validates the type of a value from a settings file."""
+    if isinstance(kind, tuple):
+        _assert_choice(key, value, kind, path)
+    elif kind == "string":
+        if not isinstance(value, str):
+            raise BuildError(f"Setting '{key}' must be a string: {path}")
+    elif kind == "bool":
+        if not isinstance(value, bool):
+            raise BuildError(f"Setting '{key}' must be true / false: {path}")
+    elif kind == "array":
+        _assert_array(key, value, path)
+
+
+def read_settings_file(
     path: str, setting_types: Mapping[str, SettingType]
 ) -> dict[str, object]:
     """Reads a settings file, checks the types, and returns a dict. Empty if the file does not exist."""
@@ -69,28 +103,8 @@ def read_settings_file(  # noqa: C901, PLR0912
     except tomllib.TOMLDecodeError as e:
         raise BuildError(f"Cannot read the settings file as TOML: {path}\n{e}") from e
     for key, value in data.items():
-        if key not in setting_types:
-            raise BuildError(
-                f"Unknown key '{key}' in the settings file: {path}\nValid keys: {', '.join(setting_types)}"
-            )
-        kind = setting_types[key]
-        if isinstance(kind, tuple):
-            _assert_choice(key, value, kind, path)
-        elif kind == "string":
-            if not isinstance(value, str):
-                raise BuildError(f"Setting '{key}' must be a string: {path}")
-        elif kind == "bool":
-            if not isinstance(value, bool):
-                raise BuildError(f"Setting '{key}' must be true / false: {path}")
-        elif kind == "array":
-            if not isinstance(value, list):
-                raise BuildError(
-                    f"Setting '{key}' must be an array of strings ([\"...\"]): {path}"
-                )
-            if not all(isinstance(item, str) for item in value):
-                raise BuildError(
-                    f"The items of setting '{key}' must be strings: {path}"
-                )
+        _assert_known_key(key, setting_types, path)
+        _assert_value_type(key, value, setting_types[key], path)
         result[key] = value
     return result
 
