@@ -9,21 +9,27 @@ A general-purpose Python script (Windows only) that packages any uv project into
 
 - `build_offline.py` / `build-offline.bat`: Entry points. The `.bat` launches the script with `uv run`.
 - `odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
-- `pyproject.toml` / `uv.lock`: The tool's own Python requirement and dependencies (runtime: loguru; dev: pytest, ruff).
+- `pyproject.toml` / `uv.lock`: The tool's own Python requirement and dependencies (runtime: loguru; dev: pytest, ruff, ty).
 - `config/settings.toml`: Shared default settings. Per-user overrides go in `config/settings.local.toml` (gitignored).
 - `tests/test_*.py`: pytest unit tests.
-- `.github/workflows/ci.yml`: CI (ruff check and pytest on Ubuntu) for pull requests.
+- `.github/workflows/ci.yml`: CI (ruff check, ty check, and pytest on Ubuntu) for pull requests.
 - `docs/spec.md`: Design notes. Open issues and pending ideas are GitHub issues.
 - `VERSION`: Release version. Pushing a change to it on `main` triggers the release workflow.
+- `.agents/docs/common/`: Agent docs copied as-is from another repository. Do not edit them here; see its `README.md`.
 
 ## Coding
 
 - Do not add runtime dependencies other than loguru, and keep the code working on Python 3.11 and later.
-- Run `uv run ruff check` and `uv run ruff format --check` before committing. Keep ruff's default rules.
+- Coding rules for every language (keeping the code easy to change): [.agents/docs/common/coding.md](.agents/docs/common/coding.md)
+- Python coding rules, including the ruff and ty checks: [.agents/docs/common/python.md](.agents/docs/common/python.md)
+- Run `uv run -m ruff check .`, `uv run -m ruff format --check .`, and `uv run -m ty check` before committing. The ruff rules and limits and the ty rules are set in `pyproject.toml`.
 - Run `uv run pytest` after changing `build_offline.py` or `odekake/*.py`, and add or update tests for the changed behavior. The tests must not require network access.
+- Adding or changing tests: [.agents/docs/common/testing.md](.agents/docs/common/testing.md)
+- Running pytest (a targeted run, the Codex sandbox): [.agents/docs/common/pytest.md](.agents/docs/common/pytest.md)
 - CI runs the tests on Ubuntu. Mark tests that need Windows (tar.exe, Windows paths, tkinter dialogs, running python.exe) with `pytest.mark.skipif(sys.platform != "win32", ...)`; write the rest to pass on Ubuntu too.
 - Write user-facing text (log output, console messages, exception messages, GUI text), code comments, docstrings, argument help, and test names in English.
 - `README.md` and `docs/spec.md` are written in Japanese. Keep them in Japanese.
+- Writing READMEs and docs (read before editing `README.md`, a file under `docs/`, `AGENTS.md`, or a file under `.agents/docs/`): [.agents/docs/common/docs.md](.agents/docs/common/docs.md)
 
 ## Working with the spec
 
@@ -32,7 +38,7 @@ A general-purpose Python script (Windows only) that packages any uv project into
   - Work plans, build/verification logs, and discussion history belong in issues and pull requests.
 - Status markers in `docs/spec.md`:
   - **(推測)** / **(未検証)**: Not backed by evidence.
-  - **(未決定)**: Awaiting the user's decision. NEVER settle these on your own.
+  - **(未決定)**: Awaiting the user's decision. Do not settle these on your own; ask the user.
   - Statements without a marker are decided or verified.
 - For items marked "実装時に提案すること" (to be proposed during implementation), present a proposal and get approval before implementing it.
 - When a change involves a new design decision or a newly verified fact, add it to `docs/spec.md`. Mark facts verified on a real machine with the date.
@@ -46,9 +52,9 @@ A general-purpose Python script (Windows only) that packages any uv project into
 
 ### Commit
 
-- Before creating a commit, read `.agents/docs/commit.md` and follow it.
+- Commit messages: [.agents/docs/common/commit.md](.agents/docs/common/commit.md)
 - Before committing, check that no personal information is included: user names, email addresses, local paths (e.g. `C:\Users\...`), machine names, or tokens.
-- NEVER put personal paths in `config/settings.toml`; use `config/settings.local.toml` instead.
+- Do not put personal paths in `config/settings.toml`: it is committed. Put them in `config/settings.local.toml`, which is gitignored.
 
 ### Pull request
 
@@ -57,4 +63,4 @@ A general-purpose Python script (Windows only) that packages any uv project into
 ## Temporary files
 
 - Create all temporary scripts and investigation files under `tmp/` at the repository root (gitignored).
-- NEVER create temporary files elsewhere; delete them when the task is complete.
+- Do not create temporary files elsewhere: other places are tracked or outside the repository. Delete them when the task is complete.

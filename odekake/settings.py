@@ -27,7 +27,7 @@ def _assert_choice(
         )
 
 
-def read_settings_file(
+def read_settings_file(  # noqa: C901, PLR0912
     path: str, setting_types: Mapping[str, SettingType]
 ) -> dict[str, object]:
     """Reads a settings file, checks the types, and returns a dict. Empty if the file does not exist."""
@@ -123,7 +123,8 @@ def get_effective_settings(
             # Accept comma-separated values too (--groups a,b)
             value = [
                 part.strip()
-                for item in value
+                # The arguments are dict[str, object]; argparse gives a list of str here.
+                for item in value  # ty: ignore[not-iterable]
                 for part in item.split(",")
                 if part.strip()
             ]

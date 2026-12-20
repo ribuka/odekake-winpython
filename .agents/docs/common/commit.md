@@ -1,3 +1,4 @@
+<!-- source: ribuka/ddviz/.agents/docs/common/commit.md @ 5f820b95 -->
 # Commit
 
 ## Message format
@@ -24,11 +25,11 @@
 Example:
 
 ```text
-perf: build_flattened_frame を縦長フレーム経由の transpose で widening する
+fix: load_config が空のファイルで落ちないようにする
 ```
 
 ## Attribution
 
-- NEVER include session URLs (e.g. `https://claude.ai/code/session_...`) in commit messages.
+- Do not include session URLs (e.g. `https://claude.ai/code/session_...`) in commit messages.
   - Omit the `Claude-Session:` trailer.
 - `Co-Authored-By:` trailers are allowed.
