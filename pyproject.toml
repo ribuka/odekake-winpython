@@ -7,7 +7,11 @@ requires-python = ">=3.11"
 dependencies = ["loguru>=0.7.3"]
 
 [dependency-groups]
-dev = ["pytest", "ruff"]
+dev = [
+    "pytest",
+    "ruff",
+    "ty",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -15,3 +19,41 @@ pythonpath = ["."]
 
 [tool.ruff]
 # Default rules and formatting (line length 88). The target version comes from requires-python.
+
+[tool.ruff.lint]
+# The limits of .agents/docs/common/coding.md and python.md, on top of the default rules.
+extend-select = ["C901", "PLR0912", "PLR0915", "RUF100", "ARG"]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest injects fixtures as arguments, used or not.
+"tests/**" = ["ARG"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 12
+max-statements = 50
+
+[tool.ty.environment]
+# The tool runs only on Windows; CI checks on Linux with the same result.
+python-platform = "win32"
+
+[tool.ty.rules]
+# These fire on code that works: the settings are dict[str, object], and log.run returns
+# str | None (None only without capture). The other rules gate CI.
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+
+[[tool.ty.overrides]]
+include = ["tests/**"]
+
+[tool.ty.overrides.rules]
+# tests check `in` on captured output typed str | None.
+unsupported-operator = "ignore"
+
+[tool.ty.terminal]
+# Fail on warnings too, such as an ignore comment that is no longer needed.
+error-on-warning = true

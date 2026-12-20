@@ -117,7 +117,8 @@ def run(
                 if input_text is not None:
                     process.stdin.write(input_text)
                     process.stdin.close()
-                for line in process.stdout:
+                # stdout=PIPE above, so process.stdout is not None.
+                for line in process.stdout:  # ty: ignore[not-iterable]
                     write_log(line.rstrip("\r\n"))
                 code = process.wait()
     except OSError as e:

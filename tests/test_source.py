@@ -211,7 +211,7 @@ def test_worktree_without_commits(repository, tmp_path, logs):
 
 
 @pytest.mark.parametrize("mode", ["remote", "worktree"])
-def test_build_uses_selected_source_for_metadata_dependencies_and_zip(
+def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: C901, PLR0915
     repository, tmp_path, monkeypatch, logs, mode
 ):
     root, _ = repository

@@ -202,7 +202,7 @@ class Build:
         self.cancelled = False
         self.result_text: str | None = None
 
-    def run(self) -> None:
+    def run(self) -> None:  # noqa: C901, PLR0912, PLR0915
         log.write_log(
             f"odekake-winpython build started: {self.start_time:%Y-%m-%d %H:%M:%S}"
         )
@@ -303,8 +303,9 @@ class Build:
         zip_path = os.path.join(out_dir, f"{name}-{version}_{self.timestamp}.zip")
         log.write_log(f"Output: {zip_path}")
         log.write_log(
-            f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "
-            f"exclude: [{', '.join(cfg['exclude'])}] / "
+            # The settings are dict[str, object]; these values are lists of str.
+            f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "  # ty: ignore[no-matching-overload]
+            f"exclude: [{', '.join(cfg['exclude'])}] / "  # ty: ignore[no-matching-overload]
             f"include_export_ignored: {cfg['include_export_ignored']} / prune_winpython: {cfg['prune_winpython']} / "
             f"installer: {cfg['installer']} / winpython_archive_format: {cfg['winpython_archive_format']}"
         )
@@ -331,9 +332,10 @@ class Build:
         log.write_step("Exporting dependencies (uv export)")
         requirements = os.path.join(WORK_DIR, "requirements.txt")
         select_args = ["--no-default-groups"]
-        for g in cfg["groups"]:
+        # The settings are dict[str, object]; these values are lists of str.
+        for g in cfg["groups"]:  # ty: ignore[not-iterable]
             select_args += ["--group", g]
-        for e in cfg["extras"]:
+        for e in cfg["extras"]:  # ty: ignore[not-iterable]
             select_args += ["--extra", e]
         log.run(
             "uv",
@@ -551,11 +553,12 @@ class Build:
             self.result_text += f"\n\nScan record:\n{scan_record}"
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str]) -> int:  # noqa: C901, PLR0912
     # The console may not be able to show every character (such as when redirected); never fail on output
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="backslashreplace")
+            # hasattr does not narrow the type of the attribute.
+            stream.reconfigure(errors="backslashreplace")  # ty: ignore[not-callable]
     log.start()
     args, given = parse_arguments(argv)
     build = Build(args, given)
