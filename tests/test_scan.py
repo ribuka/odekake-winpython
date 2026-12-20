@@ -252,7 +252,7 @@ def test_scan_cleans_up_and_preserves_zip_and_evidence(monkeypatch, tmp_path, fa
         assert not os.path.exists(os.path.join(folder, "winpython.zip"))
         return result("found 1 threats" if failure == "threat" else "found 0 threats")
 
-    def wait(*args, collected=None, **kwargs):
+    def wait(*args, collected: list, **kwargs):
         collected[:] = clean_events()
         if failure == "events":
             raise BuildError("event access failed")

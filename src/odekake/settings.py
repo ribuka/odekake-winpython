@@ -3,12 +3,37 @@
 import os
 import tomllib
 from collections.abc import Mapping
+from typing import Literal, TypedDict, cast
 
 from odekake import BuildError, log
 
 # A setting type is 'string' / 'bool' / 'array', or a tuple of values (choice).
 # A choice accepts only the values in it (case-sensitive), and its default is the first value.
 SettingType = str | tuple[str, ...]
+
+
+class Settings(TypedDict):
+    """The effective settings, keyed as cli.SETTING_TYPES (a test keeps the two in sync).
+
+    'string' is str | None (None when not set), or str when cli.SETTING_DEFAULTS gives a default;
+    'bool' is bool; 'array' is list[str]; a choice is a Literal of its values.
+    """
+
+    source: Literal["worktree", "remote"]
+    remote_ref: str
+    python_version: str | None
+    output_dir: str | None
+    include_export_ignored: bool
+    groups: list[str]
+    extras: list[str]
+    exclude: list[str]
+    prune_winpython: bool
+    import_name: str | None
+    installer: Literal["uv", "pip"]
+    winpython_archive_format: Literal["zip", "7z"]
+    virus_scan: bool
+    no_popup: bool
+    initial_dir: str | None
 
 
 def resolve_full_path(path: str) -> str:
@@ -83,7 +108,7 @@ def get_effective_settings(
     option_names: Mapping[str, str],
     repo_root: str,
     defaults: Mapping[str, object] | None = None,
-) -> dict[str, object]:
+) -> Settings:
     """Overrides key by key in the order defaults < settings.toml < settings.local.toml < arguments.
 
     arguments holds only the arguments given on the command line, keyed by setting key.
@@ -121,12 +146,16 @@ def get_effective_settings(
             value = bool(value)
         elif kind == "array":
             # Accept comma-separated values too (--groups a,b)
+            # argparse gives a list of str here (action="extend").
+            assert isinstance(value, list)
             value = [
                 part.strip()
-                # The arguments are dict[str, object]; argparse gives a list of str here.
-                for item in value  # ty: ignore[not-iterable]
+                for item in value
                 for part in item.split(",")
                 if part.strip()
             ]
         settings[key] = value
-    return settings
+    # The values have the types of Settings: read_settings_file checks the values from the files,
+    # the loop above checks or converts the arguments, and the defaults come from _default and the
+    # caller's defaults (cli.SETTING_DEFAULTS).
+    return cast("Settings", settings)

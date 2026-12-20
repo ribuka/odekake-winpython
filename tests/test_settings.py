@@ -1,13 +1,14 @@
 """Tests for src/odekake/settings.py. Writes settings.toml / settings.local.toml into a temporary folder and calls the functions."""
 
 import os
+import typing
 
 import pytest
 from conftest import write_text
 
 from odekake import BuildError
 from odekake.cli import OPTION_NAMES, SETTING_DEFAULTS, SETTING_TYPES, parse_arguments
-from odekake.settings import get_effective_settings, read_settings_file
+from odekake.settings import Settings, get_effective_settings, read_settings_file
 
 
 def new_config_dir(folder, settings_toml=None, local_toml=None) -> str:
@@ -338,6 +339,19 @@ class TestParseArguments:
             "winpython_archive_format": "7z",
             "no_popup": True,
         }
+
+    def test_settings_type_matches_setting_types(self):
+        hints = typing.get_type_hints(Settings)
+        assert sorted(hints) == sorted(SETTING_TYPES)
+        for key, kind in SETTING_TYPES.items():
+            hint = hints[key]
+            if isinstance(kind, tuple):
+                assert typing.get_origin(hint) is typing.Literal, key
+                assert typing.get_args(hint) == kind, key
+            elif kind == "string":
+                assert hint == (str if key in SETTING_DEFAULTS else str | None), key
+            else:
+                assert hint == {"bool": bool, "array": list[str]}[kind], key
 
     def test_every_setting_except_initial_dir_has_an_option(self):
         assert sorted(OPTION_NAMES) == sorted(

@@ -48,21 +48,6 @@ max-statements = 50
 # The tool runs only on Windows; CI checks on Linux with the same result.
 python-platform = "win32"
 
-[tool.ty.rules]
-# These fire on code that works: the settings are dict[str, object], and log.run returns
-# str | None (None only without capture). The other rules gate CI.
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-missing-attribute = "ignore"
-missing-union-attribute = "ignore"
-
-[[tool.ty.overrides]]
-include = ["tests/**"]
-
-[tool.ty.overrides.rules]
-# tests check `in` on captured output typed str | None.
-unsupported-operator = "ignore"
-
 [tool.ty.terminal]
 # Fail on warnings too, such as an ignore comment that is no longer needed.
 error-on-warning = true

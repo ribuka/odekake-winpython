@@ -207,6 +207,16 @@
   - `[project.scripts]` の exe: `python -m odekake` で足りるため。
   - ルートに `build_offline.py` を互換の入口として残すこと: このリポジトリの外に、この入口に依存するものがないため。
 
+## 型チェック(ty、issue #47)
+
+- ty の指摘を、ルールの無効化や行ごとの抑制コメントで止めず、型で直す。全体で無効にすると、新しいコードの同じ種類の誤りも見逃すため。
+- 実際の設定は `settings.Settings`(`TypedDict`)で表す。値の型は `cli.SETTING_TYPES` から決まり、両者のずれはテストで確かめる。
+  - `TypedDict` にした理由: `cfg["..."]` で読む今のコードと、辞書として比べるテストをそのまま使えるため。dataclass は、読む側すべてを書き換えることになるので採らなかった。
+  - 値の型は、設定ファイルを `read_settings_file` で、引数を `get_effective_settings` のループで、実行時に確かめている。そのため `get_effective_settings` の最後で1回だけ `cast` する。
+  - `"string"` は、既定値がなければ `str | None`、`cli.SETTING_DEFAULTS` に既定値があれば `str`(`remote_ref`)。TOML に null がなく、引数も文字列しか渡さないので、既定値があれば `None` にならないため。
+- `log.run` は `typing.overload` で、`capture=True` なら `str`、そうでなければ `None` を返すと書く。呼び出し側で `None` を確かめずに済むため。
+- `Build.result_text` は初期値を `""` にする。`run` の戻り値にする案より、読む側(`main` とテスト)を変えずに済むため。`run` が成功した後にしか読まない。
+
 ## Python への移行(issue #22)
 
 2026-10-07 に、実装を PowerShell から Python に移した。対象プロジェクトの指定方法、設定ファイル、ビルドの流れ、成果物の構成は変えていない。引数の名前は変わった(`-ProjectRoot` → `--project-root` など)ので、バージョンを 0.2.0 に上げた。

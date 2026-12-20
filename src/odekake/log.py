@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from typing import Literal, overload
 
 from loguru import logger
 
@@ -72,6 +73,26 @@ def open_log_file(name: str | None, log_dir: str, timestamp: str) -> None:
     logger.add(_path, format=_FILE_FORMAT, level="INFO", encoding="utf-8")
 
 
+@overload
+def run(
+    file_path: str,
+    args: list[str],
+    capture: Literal[False] = False,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> None: ...
+
+
+@overload
+def run(
+    file_path: str,
+    args: list[str],
+    capture: Literal[True],
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str: ...
+
+
 def run(
     file_path: str,
     args: list[str],
@@ -114,11 +135,13 @@ def run(
                 errors="replace",
                 env=child_env,
             ) as process:
+                # stdin and stdout are PIPE above, so they are not None.
                 if input_text is not None:
+                    assert process.stdin is not None
                     process.stdin.write(input_text)
                     process.stdin.close()
-                # stdout=PIPE above, so process.stdout is not None.
-                for line in process.stdout:  # ty: ignore[not-iterable]
+                assert process.stdout is not None
+                for line in process.stdout:
                     write_log(line.rstrip("\r\n"))
                 code = process.wait()
     except OSError as e:
