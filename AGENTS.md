@@ -14,6 +14,8 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - `config/settings.toml`: Shared default settings. Per-user overrides go in `config/settings.local.toml` (gitignored).
 - `tests/test_*.py`: pytest unit tests.
 - `.github/workflows/ci.yml`: CI (ruff check, ty check, and pytest on Ubuntu) for pull requests.
+- `README.md`: What the tool is, a Quickstart, and links to the user docs.
+- `docs/usage.md`, `docs/config.md`, `docs/offline.md`, `docs/virus-scan.md`, `docs/development.md`: User docs (usage and options, settings, preparing the target PC, Defender scan, running the tests).
 - `docs/spec.md`: Design notes. Open issues and pending ideas are GitHub issues.
 - `VERSION`: Release version, also read by hatchling as the package version. Pushing a change to it on `main` triggers the release workflow.
 - `.agents/docs/common/`: Agent docs copied as-is from another repository. Do not edit them here; see its `README.md`.
@@ -29,13 +31,13 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - Running pytest (a targeted run, the Codex sandbox): [.agents/docs/common/pytest.md](.agents/docs/common/pytest.md)
 - CI runs the tests on Ubuntu. Mark tests that need Windows (tar.exe, Windows paths, tkinter dialogs, running python.exe) with `pytest.mark.skipif(sys.platform != "win32", ...)`; write the rest to pass on Ubuntu too.
 - Write user-facing text (log output, console messages, exception messages, GUI text), code comments, docstrings, argument help, and test names in English.
-- `README.md` and `docs/spec.md` are written in Japanese. Keep them in Japanese.
+- `README.md` and the files under `docs/` are written in Japanese. Keep them in Japanese.
 - Writing READMEs and docs (read before editing `README.md`, a file under `docs/`, `AGENTS.md`, or a file under `.agents/docs/`): [.agents/docs/common/docs.md](.agents/docs/common/docs.md)
 
 ## Working with the spec
 
-- `docs/spec.md` records only what the code and tests cannot tell: why a design was chosen (including rejected alternatives) and facts verified by investigation. Do not restate behavior that the code, tests, or README already describe.
-  - User-facing usage, options, and settings belong in `README.md`.
+- `docs/spec.md` records only what the code and tests cannot tell: why a design was chosen (including rejected alternatives) and facts verified by investigation. Do not restate behavior that the code, tests, or user docs already describe.
+  - User-facing usage, options, and settings belong in the user docs under `docs/` (listed in the README's Docs section), not in the root `README.md`.
   - Work plans, build/verification logs, and discussion history belong in issues and pull requests.
 - Status markers in `docs/spec.md`:
   - **(推測)** / **(未検証)**: Not backed by evidence.
