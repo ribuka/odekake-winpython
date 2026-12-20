@@ -19,7 +19,7 @@ Python の実行環境には WinPython(dot 版)を使い、依存ライブラリ
 - 作業ツリーから作る場合は、未コミットの変更や未 add のファイルがないこと(gitignore の対象は除く)
 - 自分のコードが `src\` の下にある(`[build-system]` を持つ構成)
 - `uv build --wheel` で wheel を作れる(ZIP に入れるファイルだけで作れること。下の「プロジェクトのメタデータ(dist-info)」を参照)
-- `build_offline.py` の `WINPYTHON_TABLE` に載っている版(現在は 3.12 / 3.13 / 3.14 など)を使う(`.python-version` などで指定)。ほかの版は URL と SHA-256 を追加すれば使える
+- `src\odekake\cli.py` の `WINPYTHON_TABLE` に載っている版(現在は 3.12 / 3.13 / 3.14 など)を使う(`.python-version` などで指定)。ほかの版は URL と SHA-256 を追加すれば使える
 
 ## 使い方
 
@@ -189,7 +189,7 @@ odekake-winpython\
 
 そのため、この zip は別の場所(NAS など)に控えておくことを勧めます。
 控えた zip を `.build\downloads\` に同じファイル名で置けば、ダウンロードせずに使います。
-ファイル名は、`build_offline.py` の `WINPYTHON_TABLE` にある URL の末尾と同じです。
+ファイル名は、`src\odekake\cli.py` の `WINPYTHON_TABLE` にある URL の末尾と同じです。
 置いたファイルが正しいかは SHA-256 で照合し、一致しなければダウンロードし直します。
 
 ## 出力される ZIP
@@ -248,7 +248,7 @@ Get-FileHash .\myproject-1.0.0_20261006T120000.zip -Algorithm SHA256
 
 ## テスト(このリポジトリを修正する人向け)
 
-`odekake\*.py` の一部に、pytest の単体テストがあります(`tests\`)。WinPython のダウンロードもネットワークも使わず、数秒で終わります。`git` は使います。
+`src\odekake\*.py` の一部に、pytest の単体テストがあります(`tests\`)。WinPython のダウンロードもネットワークも使わず、数秒で終わります。`git` は使います。
 
 リポジトリのフォルダで次を実行します(初回は uv が pytest、ruff、ty を入れます)。
 

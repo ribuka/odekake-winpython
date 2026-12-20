@@ -7,14 +7,15 @@ A general-purpose Python script (Windows only) that packages any uv project into
 
 ## Repository layout
 
-- `build_offline.py` / `build-offline.bat`: Entry points. The `.bat` launches the script with `uv run`.
-- `odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
+- `build-offline.bat`: Entry point. It runs `python -m odekake` with `uv run`, which installs this repository as an editable package.
+- `src/odekake/cli.py`: Command line entry point (arguments and the build flow). `src/odekake/__main__.py` calls it.
+- `src/odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
 - `pyproject.toml` / `uv.lock`: The tool's own Python requirement and dependencies (runtime: loguru; dev: pytest, ruff, ty).
 - `config/settings.toml`: Shared default settings. Per-user overrides go in `config/settings.local.toml` (gitignored).
 - `tests/test_*.py`: pytest unit tests.
 - `.github/workflows/ci.yml`: CI (ruff check, ty check, and pytest on Ubuntu) for pull requests.
 - `docs/spec.md`: Design notes. Open issues and pending ideas are GitHub issues.
-- `VERSION`: Release version. Pushing a change to it on `main` triggers the release workflow.
+- `VERSION`: Release version, also read by hatchling as the package version. Pushing a change to it on `main` triggers the release workflow.
 - `.agents/docs/common/`: Agent docs copied as-is from another repository. Do not edit them here; see its `README.md`.
 
 ## Coding
@@ -23,7 +24,7 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - Coding rules for every language (keeping the code easy to change): [.agents/docs/common/coding.md](.agents/docs/common/coding.md)
 - Python coding rules, including the ruff and ty checks: [.agents/docs/common/python.md](.agents/docs/common/python.md)
 - Run `uv run -m ruff check .`, `uv run -m ruff format --check .`, and `uv run -m ty check` before committing. The ruff rules and limits and the ty rules are set in `pyproject.toml`.
-- Run `uv run pytest` after changing `build_offline.py` or `odekake/*.py`, and add or update tests for the changed behavior. The tests must not require network access.
+- Run `uv run pytest` after changing `src/odekake/*.py`, and add or update tests for the changed behavior. The tests must not require network access.
 - Adding or changing tests: [.agents/docs/common/testing.md](.agents/docs/common/testing.md)
 - Running pytest (a targeted run, the Codex sandbox): [.agents/docs/common/pytest.md](.agents/docs/common/pytest.md)
 - CI runs the tests on Ubuntu. Mark tests that need Windows (tar.exe, Windows paths, tkinter dialogs, running python.exe) with `pytest.mark.skipif(sys.platform != "win32", ...)`; write the rest to pass on Ubuntu too.
