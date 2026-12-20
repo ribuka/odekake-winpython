@@ -113,6 +113,9 @@ def get_downloads_folder() -> str:
             raise OSError(
                 f"SHGetKnownFolderPath failed (HRESULT 0x{hr & 0xFFFFFFFF:08X})"
             )
+        # Not None when the call succeeded.
+        if path_ptr.value is None:
+            raise OSError("SHGetKnownFolderPath returned no path")
         return ctypes.wstring_at(path_ptr.value)
     finally:
         ctypes.windll.ole32.CoTaskMemFree(path_ptr)

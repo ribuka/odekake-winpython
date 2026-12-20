@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import os
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -139,7 +140,7 @@ class TestInstallDistInfo:
         dist = importlib.metadata.Distribution.at(site / "foo_bar-1.2.3.dist-info")
         files = dist.files
         assert files is not None
-        assert all(f.locate().is_file() for f in files)
+        assert all(Path(f.locate()).is_file() for f in files)
 
     def test_replaces_the_installer_and_drops_record_signatures(self, tmp_path):
         wheel = foo_wheel(

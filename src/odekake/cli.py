@@ -9,6 +9,7 @@ Example:
 
 import argparse
 import datetime
+import io
 import os
 import shutil
 import sys
@@ -201,7 +202,8 @@ class Build:
         self.timestamp = self.start_time.strftime("%Y%m%dT%H%M%S")
         self.no_popup = bool(given.get("no_popup"))
         self.cancelled = False
-        self.result_text: str | None = None
+        # Set at the end of run; read only after run succeeds.
+        self.result_text = ""
 
     def run(self) -> None:  # noqa: C901, PLR0912, PLR0915
         log.write_log(
@@ -286,7 +288,7 @@ class Build:
         )
 
         minor = project.get_python_minor(
-            root, self.given.get("python_version"), cfg["python_version"]
+            root, self.args.python_version, cfg["python_version"]
         )
         if minor not in WINPYTHON_TABLE:
             raise BuildError(
@@ -305,8 +307,8 @@ class Build:
         log.write_log(f"Output: {zip_path}")
         log.write_log(
             # The settings are dict[str, object]; these values are lists of str.
-            f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "  # ty: ignore[no-matching-overload]
-            f"exclude: [{', '.join(cfg['exclude'])}] / "  # ty: ignore[no-matching-overload]
+            f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "
+            f"exclude: [{', '.join(cfg['exclude'])}] / "
             f"include_export_ignored: {cfg['include_export_ignored']} / prune_winpython: {cfg['prune_winpython']} / "
             f"installer: {cfg['installer']} / winpython_archive_format: {cfg['winpython_archive_format']}"
         )
@@ -334,9 +336,9 @@ class Build:
         requirements = os.path.join(WORK_DIR, "requirements.txt")
         select_args = ["--no-default-groups"]
         # The settings are dict[str, object]; these values are lists of str.
-        for g in cfg["groups"]:  # ty: ignore[not-iterable]
+        for g in cfg["groups"]:
             select_args += ["--group", g]
-        for e in cfg["extras"]:  # ty: ignore[not-iterable]
+        for e in cfg["extras"]:
             select_args += ["--extra", e]
         log.run(
             "uv",
@@ -557,9 +559,8 @@ class Build:
 def main(argv: list[str]) -> int:  # noqa: C901, PLR0912
     # The console may not be able to show every character (such as when redirected); never fail on output
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            # hasattr does not narrow the type of the attribute.
-            stream.reconfigure(errors="backslashreplace")  # ty: ignore[not-callable]
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     log.start()
     args, given = parse_arguments(argv)
     build = Build(args, given)
