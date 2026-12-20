@@ -2,6 +2,8 @@
 
 import subprocess
 import zipfile
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -209,72 +211,97 @@ def test_worktree_without_commits(repository, tmp_path, logs):
     assert any("(no commits)" in message for message in logs)
 
 
-@pytest.mark.parametrize("mode", ["remote", "worktree"])
-def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: C901, PLR0915
-    repository, tmp_path, monkeypatch, logs, mode
-):
-    root, _ = repository
-    expected = git(root, "rev-parse", "HEAD")
+class FakeCommands:
+    """Replaces log.run: runs git, fakes uv and WinPython's python, and records what uv received."""
+
+    def __init__(self):
+        self.run_git = log.run
+        self.uv_roots = []
+        self.wheel_sources = []
+
+    def __call__(self, command, args, **kwargs):
+        if command == "git":
+            return self.run_git(command, args, **kwargs)
+        if command == "uv":
+            return self.uv(args)
+        if "import importlib.metadata" in args[-1]:
+            return "1.0\n"
+        return ""
+
+    def uv(self, args):
+        if args == ["--version"]:
+            return "uv test"
+        if args[0] == "build":
+            self.build_wheel(args)
+            return ""
+        self.uv_roots.append(args[args.index("--project") + 1])
+        if args[0] == "export":
+            Path(args[args.index("--output-file") + 1]).write_text("", encoding="utf-8")
+        return ""
+
+    def build_wheel(self, args):
+        source_dir = Path(args[args.index("--directory") + 1])
+        self.wheel_sources.append(
+            sorted(
+                p.relative_to(source_dir).as_posix()
+                for p in source_dir.rglob("*")
+                if p.is_file()
+            )
+        )
+        out_dir = Path(args[args.index("--out-dir") + 1])
+        with zipfile.ZipFile(out_dir / "sample-1.0-py3-none-any.whl", "w") as w:
+            w.writestr("sample-1.0.dist-info/METADATA", "Version: 1.0\n")
+
+
+def fake_expand_winpython(archive, destination, work_dir):
+    destination = Path(destination)
+    (destination / "python/Lib/site-packages").mkdir(parents=True)
+    (destination / "python/python.exe").write_bytes(b"test")
+
+
+def change_target_outside_source(root, mode):
+    """Changes the target so that only a build from the selected source gives the expected ZIP.
+
+    Returns the commit the build should record.
+    """
     if mode == "remote":
         (root / "pyproject.toml").unlink()
         (root / "uv.lock").unlink()
         (root / ".python-version").write_text("3.99", encoding="utf-8")
         (root / "code.py").write_text("dirty", encoding="utf-8")
         (root / "extra").write_text("extra", encoding="utf-8")
-    else:
-        (root / ".gitignore").write_text("ignored\n", encoding="utf-8")
-        git(root, "add", ".gitignore")
-        git(root, "commit", "-m", "Ignore")
-        expected = git(root, "rev-parse", "HEAD")
-        (root / "ignored").write_text("ignored", encoding="utf-8")
+        return git(root, "rev-parse", "HEAD")
+    (root / ".gitignore").write_text("ignored\n", encoding="utf-8")
+    git(root, "add", ".gitignore")
+    git(root, "commit", "-m", "Ignore")
+    (root / "ignored").write_text("ignored", encoding="utf-8")
+    return git(root, "rev-parse", "HEAD")
+
+
+@dataclass
+class FinishedBuild:
+    mode: str
+    root: Path
+    expected_commit: str
+    work: Path
+    commands: FakeCommands
+    build: cli.Build
+    zip_path: Path
+
+
+@pytest.fixture(params=["remote", "worktree"])
+def finished_build(request, repository, tmp_path, monkeypatch):
+    """Runs a build from the remote or the worktree with WinPython and uv faked."""
+    mode = request.param
+    root, _ = repository
+    expected_commit = change_target_outside_source(root, mode)
     work = tmp_path / "work"
     monkeypatch.setattr(cli, "WORK_DIR", str(work))
     monkeypatch.setattr(log, "open_log_file", lambda *args: None)
-    original_run = log.run
-    uv_roots = []
-    wheel_sources = []
-
-    def run(command, args, **kwargs):
-        from pathlib import Path
-
-        if command == "git":
-            return original_run(command, args, **kwargs)
-        if command == "uv":
-            if args == ["--version"]:
-                return "uv test"
-            if args[0] == "build":
-                source_dir = Path(args[args.index("--directory") + 1])
-                wheel_sources.append(
-                    sorted(
-                        p.relative_to(source_dir).as_posix()
-                        for p in source_dir.rglob("*")
-                        if p.is_file()
-                    )
-                )
-                out_dir = Path(args[args.index("--out-dir") + 1])
-                with zipfile.ZipFile(out_dir / "sample-1.0-py3-none-any.whl", "w") as w:
-                    w.writestr("sample-1.0.dist-info/METADATA", "Version: 1.0\n")
-                return ""
-            uv_roots.append(args[args.index("--project") + 1])
-            if args[0] == "export":
-                Path(args[args.index("--output-file") + 1]).write_text(
-                    "", encoding="utf-8"
-                )
-        if "import importlib.metadata" in args[-1]:
-            return "1.0\n"
-        return ""
-
-    monkeypatch.setattr(log, "run", run)
+    commands = FakeCommands()
+    monkeypatch.setattr(log, "run", commands)
     monkeypatch.setattr(cli.winpython, "get_winpython_archive", lambda *args: "unused")
-
-    def expand(archive, destination, work_dir):
-        from pathlib import Path
-
-        destination = Path(destination)
-        (destination / "python/Lib/site-packages").mkdir(parents=True)
-        (destination / "python/python.exe").write_bytes(b"test")
-
-    monkeypatch.setattr(cli.winpython, "expand_winpython", expand)
+    monkeypatch.setattr(cli.winpython, "expand_winpython", fake_expand_winpython)
     monkeypatch.setattr(cli.ziputil, "get_system_tar_path", lambda: "unused")
     args, given = cli.parse_arguments(
         [
@@ -289,28 +316,58 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: 
     )
     build = cli.Build(args, given)
     build.run()
-    source_root = str(work / "source") if mode == "remote" else str(root)
-    assert uv_roots == [source_root, source_root]
-    with zipfile.ZipFile(next(tmp_path.glob("sample-1.0_*.zip"))) as archive:
+    zip_path = next(tmp_path.glob("sample-1.0_*.zip"))
+    return FinishedBuild(mode, root, expected_commit, work, commands, build, zip_path)
+
+
+def test_build_runs_uv_on_selected_source(finished_build):
+    source_root = (
+        str(finished_build.work / "source")
+        if finished_build.mode == "remote"
+        else str(finished_build.root)
+    )
+    assert finished_build.commands.uv_roots == [source_root, source_root]
+
+
+def test_build_zip_holds_committed_files_of_selected_source(finished_build):
+    with zipfile.ZipFile(finished_build.zip_path) as archive:
         assert archive.read("code.py") == b"committed\n"
         assert "extra" not in archive.namelist()
         assert "hidden" not in archive.namelist()
-        # The wheel is built from a copy of the files in the ZIP, not in the target project
-        assert wheel_sources == [
+
+
+def test_build_builds_wheel_from_copy_of_zip_files(finished_build):
+    # The wheel is built from a copy of the files in the ZIP, not in the target project
+    with zipfile.ZipFile(finished_build.zip_path) as archive:
+        assert finished_build.commands.wheel_sources == [
             sorted(name for name in archive.namelist() if name != "winpython.zip")
         ]
-        with archive.open("winpython.zip") as inner, zipfile.ZipFile(inner) as wp:
-            assert "python/Lib/site-packages/sample-1.0.dist-info/METADATA" in (
-                wp.namelist()
-            )
+
+
+def test_build_places_project_metadata_in_winpython(finished_build, logs):
+    with (
+        zipfile.ZipFile(finished_build.zip_path) as archive,
+        archive.open("winpython.zip") as inner,
+        zipfile.ZipFile(inner) as wp,
+    ):
+        assert "python/Lib/site-packages/sample-1.0.dist-info/METADATA" in (
+            wp.namelist()
+        )
     assert not any("differs" in message for message in logs)
-    assert f"Source: {mode}" in build.result_text
-    if mode == "remote":
-        assert "origin/main" in build.result_text
+
+
+def test_build_result_records_selected_source(finished_build):
+    result_text = finished_build.build.result_text
+    assert f"Source: {finished_build.mode}" in result_text
+    if finished_build.mode == "remote":
+        assert "origin/main" in result_text
     else:
-        assert "Worktree: clean" in build.result_text
-    assert expected in build.result_text
-    assert not work.exists()
+        assert "Worktree: clean" in result_text
+    assert finished_build.expected_commit in result_text
+
+
+def test_build_removes_work_folder(finished_build):
+    assert not finished_build.work.exists()
 
 
 @pytest.mark.parametrize("subfolder", [False, True])
