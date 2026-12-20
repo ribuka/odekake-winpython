@@ -11,6 +11,7 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - `src/odekake/cli.py`: Command line entry point (arguments and the build flow). `src/odekake/__main__.py` calls it.
 - `src/odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
 - `pyproject.toml` / `uv.lock`: The tool's own Python requirement and dependencies (runtime: loguru; dev: pytest, ruff, ty).
+- `.python-version`: The Python version that `uv run` (the `.bat`, local runs, and CI) uses to run the tool.
 - `config/settings.toml`: Shared default settings. Per-user overrides go in `config/settings.local.toml` (gitignored).
 - `tests/test_*.py`: pytest unit tests.
 - `.github/workflows/ci.yml`: CI (ruff check, ty check, and pytest on Ubuntu) for pull requests.
