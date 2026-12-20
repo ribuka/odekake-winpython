@@ -59,10 +59,6 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - Before committing, check that no personal information is included: user names, email addresses, local paths (e.g. `C:\Users\...`), machine names, or tokens.
 - Do not put personal paths in `config/settings.toml`: it is committed. Put them in `config/settings.local.toml`, which is gitignored.
 
-### Pull request
-
-- When creating a pull request, read `.agents/docs/pull-request.md` and follow it.
-
 ## Temporary files
 
 - Create all temporary scripts and investigation files under `tmp/` at the repository root (gitignored).
