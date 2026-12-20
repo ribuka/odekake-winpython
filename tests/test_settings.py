@@ -156,6 +156,30 @@ class TestGetEffectiveSettings:
         )
         assert effective({}, root)["initial_dir"] == "%USERPROFILE%\\repos"
 
+    def test_startup_ui_is_the_folder_dialog_by_default(self, tmp_path):
+        assert effective({}, tmp_path)["startup_ui"] == "folder_dialog"
+
+    def test_startup_ui_can_be_set_to_the_window_in_settings_local_toml(self, tmp_path):
+        root = new_config_dir(tmp_path, None, 'startup_ui = "window"')
+        assert effective({}, root)["startup_ui"] == "window"
+
+    @pytest.mark.parametrize("value", ["Window", "gui", ""])
+    def test_fails_on_an_invalid_startup_ui(self, value, tmp_path):
+        """startup_ui is a choice, case-sensitive like the other choices."""
+        root = new_config_dir(tmp_path, f'startup_ui = "{value}"')
+        with pytest.raises(BuildError) as e:
+            effective({}, root)
+        assert (
+            'Setting \'startup_ui\' must be one of "folder_dialog" / "window"'
+            in str(e.value)
+        )
+
+    def test_startup_ui_has_no_argument(self, capsys):
+        """startup_ui is for the settings files only; --gui opens the window by argument."""
+        with pytest.raises(SystemExit):
+            parse_arguments(["--startup-ui", "window"])
+        assert "unrecognized arguments: --startup-ui" in capsys.readouterr().err
+
     def test_fails_when_the_config_path_file_does_not_exist(self, tmp_path):
         missing = str(tmp_path / "missing" / "settings.toml")
         with pytest.raises(BuildError) as e:
@@ -353,9 +377,9 @@ class TestParseArguments:
             else:
                 assert hint == {"bool": bool, "array": list[str]}[kind], key
 
-    def test_every_setting_except_initial_dir_has_an_option(self):
+    def test_every_setting_except_the_settings_file_only_ones_has_an_option(self):
         assert sorted(OPTION_NAMES) == sorted(
-            k for k in SETTING_TYPES if k != "initial_dir"
+            k for k in SETTING_TYPES if k not in ("initial_dir", "startup_ui")
         )
 
 

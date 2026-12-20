@@ -10,6 +10,8 @@ from conftest import write_text
 
 from odekake import BuildError, log
 from odekake.project import (
+    DependencyChoices,
+    get_dependency_choices,
     get_non_pypi_requirements,
     get_project_files,
     get_project_version,
@@ -499,3 +501,53 @@ source = { directory = "../local-pkg" }
 
     def test_ignores_a_trailing_slash_in_the_url(self, check):
         assert check("requests==2.32.3\n", "https://pypi.org/simple/") == []
+
+
+class TestGetDependencyChoices:
+    def test_is_empty_without_the_tables(self):
+        assert get_dependency_choices({}) == DependencyChoices((), (), frozenset())
+
+    def test_lists_one_group_and_one_extra(self):
+        data = {
+            "dependency-groups": {"dev": []},
+            "project": {"optional-dependencies": {"cuda": []}},
+        }
+        assert get_dependency_choices(data) == DependencyChoices(
+            ("dev",), ("cuda",), frozenset()
+        )
+
+    def test_keeps_the_order_of_many_groups(self):
+        data = {"dependency-groups": {"zeta": [], "alpha": [], "gui": []}}
+        assert get_dependency_choices(data).groups == ("zeta", "alpha", "gui")
+
+    def test_takes_the_default_groups_from_tool_uv(self):
+        data = {
+            "dependency-groups": {"dev": [], "gui": []},
+            "tool": {"uv": {"default-groups": ["dev"]}},
+        }
+        assert get_dependency_choices(data).default_groups == {"dev"}
+
+    def test_all_default_groups_means_every_group(self):
+        data = {
+            "dependency-groups": {"dev": [], "gui": []},
+            "tool": {"uv": {"default-groups": "all"}},
+        }
+        assert get_dependency_choices(data).default_groups == {"dev", "gui"}
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"dependency-groups": ["dev"]},
+            {"project": "x", "tool": {"uv": "x"}},
+            {"project": {"optional-dependencies": ["cuda"]}},
+            {"tool": {"uv": {"default-groups": 1}}},
+        ],
+        ids=[
+            "groups not a table",
+            "project and uv not tables",
+            "extras not a table",
+            "default-groups a number",
+        ],
+    )
+    def test_treats_tables_of_the_wrong_type_as_empty(self, data):
+        assert get_dependency_choices(data) == DependencyChoices((), (), frozenset())

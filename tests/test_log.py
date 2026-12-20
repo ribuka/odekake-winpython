@@ -95,3 +95,39 @@ class TestRun:
     def test_fails_when_the_command_cannot_be_run(self, tmp_path):
         with pytest.raises(BuildError, match="^Cannot run the external command: "):
             log.run(str(tmp_path / "no-such-command"), [])
+
+
+def test_start_forgets_the_log_file_and_lines_of_the_previous_run(fresh_log, tmp_path):
+    log.start()
+    real_write_log("first run")
+    log.open_log_file("first", str(tmp_path), "20261220T100000")
+    log.start()
+    assert log.log_path() is None
+    real_write_log("second run")
+    log.open_log_file("second", str(tmp_path), "20261220T100100")
+    logger.remove()  # closes the files
+    first = (tmp_path / "20261220T100000_first.log").read_text(encoding="utf-8")
+    second = (tmp_path / "20261220T100100_second.log").read_text(encoding="utf-8")
+    assert "second run" not in first
+    assert "first run" not in second
+    assert "second run" in second
+
+
+def test_start_works_without_a_console(fresh_log, monkeypatch, tmp_path):
+    """Under pythonw, sys.stderr is None."""
+    monkeypatch.setattr(sys, "stderr", None)
+    log.start()
+    real_write_log("no console")
+    log.open_log_file(None, str(tmp_path), "20261220T100000")
+    logger.remove()
+    assert "no console" in (tmp_path / "20261220T100000.log").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_start_passes_each_line_and_its_color_to_the_callback(fresh_log):
+    lines: list[tuple[str, str | None]] = []
+    log.start(on_line=lambda message, color: lines.append((message, color)))
+    real_write_log("plain")
+    real_write_log("red {braces} <tags>", color="red")
+    assert lines == [("plain", None), ("red {braces} <tags>", "red")]

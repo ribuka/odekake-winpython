@@ -34,6 +34,7 @@ class Settings(TypedDict):
     virus_scan: bool
     no_popup: bool
     initial_dir: str | None
+    startup_ui: Literal["folder_dialog", "window"]
 
 
 def resolve_full_path(path: str) -> str:

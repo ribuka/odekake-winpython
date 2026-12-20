@@ -26,6 +26,33 @@ ZIP を作る PC の前提、対象プロジェクトの条件、実行のしか
 
 出力先は、既定ではダウンロードフォルダです。
 
+## 画面から実行する
+
+`build-offline-gui.bat` をダブルクリックすると、対象フォルダ・依存グループ・設定を選ぶウィンドウが開きます。
+
+1. Project の `Browse...` で、対象プロジェクトのフォルダを選びます(入力欄に直接書いて Enter でも読み込みます)。
+2. name・版・Python の版が表示され、Groups と Extras にプロジェクトの依存グループと extras が並びます。
+3. 必要な項目を選んで `Build` を押します。ログは下の Log 欄に流れます。
+4. 終わると、Result 欄に出力先と SHA-256 が出ます。`Open folder` で出力先を開き、`Copy SHA-256` で SHA-256 をコピーできます。
+
+- 各項目の初期値は、設定ファイル(`config\settings.toml` と `settings.local.toml`)の値です。
+- 起動時にコンソールが一瞬だけ開き、すぐに閉じます。
+- 画面で選んだ値は保存しません。同じ設定を何度も使う場合は、設定ファイルに書くか、Command 欄のコマンドを使います。
+- Command 欄には、同じビルドになる `build-offline.bat` のコマンドが出ます(`Copy` でコピー)。すべての設定を引数で書くので、設定ファイルが違う PC でも同じ結果になります。
+  - ただし、Python が `Auto` のときは `--python-version` を書きません。
+- Groups と Extras:
+  - `(default)` は、pyproject の `[tool.uv] default-groups` にあるグループです。目印だけで、チェックが付くのは設定ファイルの `groups` / `extras` にあるものだけです。
+  - 設定ファイルにあってプロジェクトにない名前は、黄色で知らせ、ビルドには渡しません。
+- Source を `Remote branch` にすると、グループや版は、最後に fetch した `<remote_ref>` の内容から読みます。画面では fetch しません(fetch はビルドの開始時に行います)。
+  - その ref を読めないときや、フォルダがリポジトリの最上位でないときは、作業ツリーから読んで、理由を黄色で出します。
+- `Advanced` を開くと、Python の版、Import name、Exclude(1行に1パターン)、export-ignore の扱いを変えられます。
+- 同じウィンドウで、何度でもビルドできます。ビルドを途中で止めるボタンはありません。
+- ビルド中にウィンドウを閉じると、確認のうえでプロセスを終えます。ビルドは途中で止まり、作業フォルダ(`.build\work\`)が残ります。
+- 起動できなかったとき:
+  - uv の段階の失敗は、コンソールにエラーを出して止まります。
+  - それより後の失敗(設定ファイルの誤りなど)は、メッセージボックスに出し、`logs\` にも書きます。
+- `build-offline.bat` を引数なしで実行したときにも、このウィンドウを開くことができます。設定ファイルの `startup_ui` で切り替えます([設定](config.md#設定ファイル)を参照)。
+
 ## コマンドで実行する
 
 ```bat
@@ -36,7 +63,7 @@ build-offline.bat --project-root D:\work\myproject
 
 | オプション | 説明 |
 |---|---|
-| `--project-root <フォルダ>` | 対象プロジェクト。省略するとフォルダ選択ダイアログが出ます |
+| `--project-root <フォルダ>` | 対象プロジェクト。省略するとフォルダ選択ダイアログが出ます(`startup_ui = "window"` のときはウィンドウが開きます) |
 | `--source worktree` / `--source remote` | 作業ツリー / fetch したリモートのブランチから作る(既定は `worktree`) |
 | `--remote-ref origin/main` | `remote` のときに使うリモートのブランチ(既定は `origin/main`) |
 | `--output-dir <フォルダ>` | 出力先(既存のフォルダを指定) |
@@ -52,6 +79,7 @@ build-offline.bat --project-root D:\work\myproject
 | `--virus-scan` / `--no-virus-scan` | 完成した ZIP を Microsoft Defender でスキャンし、証跡を保存する(既定は無効) |
 | `--no-popup` | 終了時のポップアップを出さない |
 | `--config-path <ファイル>` | 設定ファイル(既定は `config\settings.toml`。同じフォルダの `settings.local.toml` も読みます) |
+| `--gui` | ウィンドウを開く。一緒に渡したオプションは、ウィンドウの初期値になります([画面から実行する](#画面から実行する)を参照) |
 
 - `--groups` などの複数の値は、`--groups a b`、`--groups a --groups b`、`--groups a,b` のどれでも指定できます。
 - 真偽値のオプションは、`--prune-winpython` / `--no-prune-winpython` のように、`--no-` を付けると設定ファイルの値を打ち消せます。

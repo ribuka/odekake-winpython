@@ -4,7 +4,7 @@
 
 ## 設定ファイル
 
-毎回同じオプションを使う場合は、設定ファイルに書けます。キー名は、オプション名の `-` を `_` にした形です(`initial_dir` にはオプションがありません)。
+毎回同じオプションを使う場合は、設定ファイルに書けます。キー名は、オプション名の `-` を `_` にした形です(`initial_dir` と `startup_ui` にはオプションがありません)。
 
 | キー | オプション |
 |---|---|
@@ -21,6 +21,7 @@
 | `virus_scan` | `--virus-scan` |
 | `no_popup` | `--no-popup` |
 | `initial_dir` | (なし) |
+| `startup_ui` | (なし) |
 
 - `config\settings.toml` … 共通の設定(コミットされるので個人のパスは書かない)
 - `config\settings.local.toml` … 個人用の設定(git の管理外)
@@ -42,6 +43,15 @@ output_dir = 'D:\export'
 ```toml
 initial_dir = '%USERPROFILE%\repos'
 ```
+
+`build-offline.bat` を引数なしで実行したときに、フォルダ選択ダイアログの代わりにウィンドウを開くには、`startup_ui` を `"window"` にします(既定は `"folder_dialog"`)。ウィンドウについては[画面から実行する](usage.md#画面から実行する)を参照してください。
+
+```toml
+startup_ui = "window"
+```
+
+- `--project-root` を指定したときは、`startup_ui` にかかわらず、ウィンドウを開かずにビルドします。
+- オプションはありません。その回だけウィンドウを開くには `--gui` を指定します(または `build-offline-gui.bat` を使います)。
 
 ## 依存のインストール方法
 

@@ -1,0 +1,248 @@
+"""Tests for src/odekake/app.py: the widgets of the window and how they are wired.
+
+The window is created but kept hidden, dialogs are replaced, and builds are replaced by a fake.
+Not covered: the layout as seen, real file dialogs, and real builds.
+"""
+
+import sys
+import threading
+import time
+
+import pytest
+from conftest import write_text
+from loguru import logger
+
+from odekake import cli, log
+
+if sys.platform != "win32":
+    pytest.skip("needs tkinter with a display (Windows)", allow_module_level=True)
+
+import tkinter as tk
+
+from odekake import app
+
+# conftest replaces log.write_log in every test, so keep the real one for the fake build
+real_write_log = log.write_log
+
+PYPROJECT = """\
+[project]
+name = "sample"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+cuda = ["x"]
+
+[dependency-groups]
+dev = ["pytest"]
+gui = ["y"]
+
+[tool.uv]
+default-groups = ["dev"]
+"""
+
+
+class FakeExecute:
+    """Stands in for cli.execute: logs a line, waits until released, and returns the given exit code."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.calls: list[tuple] = []
+        self.code = 0
+
+    def __call__(self, args, given):
+        self.calls.append((args, given))
+        real_write_log("building", color="cyan")
+        self.release.wait(timeout=30)
+        build = cli.Build(args, given)
+        if self.code == 0:
+            build.zip_path = "D:\\out\\sample.zip"
+            build.sha256 = "ABC123"
+            build.result_text = "Output:\nD:\\out\\sample.zip\n\nSHA-256:\nABC123"
+        else:
+            build.error_message = "boom"
+        return self.code, build
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "project"
+    write_text(root / "pyproject.toml", PYPROJECT)
+    write_text(root / "VERSION", "1.0\n")
+    write_text(root / ".python-version", "3.13\n")
+    return root
+
+
+@pytest.fixture
+def fake():
+    return FakeExecute()
+
+
+@pytest.fixture(scope="module")
+def tk_root():
+    """One Tk for all the tests: creating Tk again and again in a process can fail in Tcl
+    (invalid command name "tcl_findLibrary")."""
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def closed():
+    """Records the calls that would end the process when the window is closed during a build."""
+    return []
+
+
+@pytest.fixture
+def window(tmp_path, project, fake, monkeypatch, tk_root, closed):
+    """A hidden window on the project, with groups = ["gui", "missing"] in the settings file."""
+    monkeypatch.setattr(log, "_path", None)
+    monkeypatch.setattr(log, "_buffer", [])
+    settings_file = tmp_path / "settings.toml"
+    write_text(settings_file, 'groups = ["gui", "missing"]\nprune_winpython = true\n')
+    args, given = cli.parse_arguments(
+        ["--gui", "--project-root", str(project), "--config-path", str(settings_file)]
+    )
+    root = tk.Toplevel(tk_root)
+    root.withdraw()
+    window = app.BuildWindow(
+        root,
+        args,
+        cli.load_settings(args, given),
+        execute=fake,
+        on_close_during_build=lambda: closed.append(True),
+    )
+    yield window
+    fake.release.set()
+    if window.worker is not None:
+        window.worker.join(timeout=30)
+    if root.winfo_exists():
+        root.destroy()
+    logger.remove()
+
+
+def wait_until(window, condition, timeout=10.0):
+    """Runs the event loop until the condition holds."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        window.root.update()
+
+
+def text_of(widget) -> str:
+    return widget.get("1.0", "end").rstrip("\n")
+
+
+def build_once(window, fake, code=0):
+    fake.code = code
+    window.start_build()
+    fake.release.set()
+    wait_until(window, lambda: not window.building)
+    fake.release.clear()
+
+
+def test_describes_the_project(window):
+    assert (
+        window.summary_label.cget("text")
+        == "sample · 1.0 · Python 3.13 (.python-version)"
+    )
+
+
+def test_lists_the_groups_with_the_default_marker_and_checks_the_selected_ones(window):
+    buttons = window.choice_buttons["groups"]
+    assert {name: b.cget("text") for name, b in buttons.items()} == {
+        "dev": "dev (default)",
+        "gui": "gui",
+    }
+    variables = window.choice_variables["groups"]
+    assert variables["gui"].get() is True
+    assert variables["dev"].get() is False
+    assert list(window.choice_buttons["extras"]) == ["cuda"]
+
+
+def test_reports_the_selected_groups_the_project_lacks(window):
+    assert window.missing_label.cget("text") == "Not in the project (not used): missing"
+
+
+def test_the_command_follows_the_form(window):
+    assert "--prune-winpython" in window.command_var.get()
+    window.prune_var.set(False)
+    assert "--no-prune-winpython" in window.command_var.get()
+    window.choice_buttons["groups"]["dev"].invoke()
+    assert "--groups dev gui" in window.command_var.get()
+
+
+def test_build_is_disabled_without_a_project_folder(window):
+    window.project_var.set("")
+    assert window.build_button.cget("state") == "disabled"
+
+
+def test_disables_the_inputs_during_a_build_and_shows_its_log(window, fake):
+    window.start_build()
+    wait_until(window, lambda: "building" in text_of(window.log_text))
+    assert window.build_button.cget("state") == "disabled"
+    assert all(str(widget["state"]) == "disabled" for widget, _ in window.inputs)
+    assert window.choice_buttons["groups"]["gui"].cget("state") == "disabled"
+    fake.release.set()
+    wait_until(window, lambda: not window.building)
+    assert window.build_button.cget("state") == "normal"
+    assert all(str(widget["state"]) == state for widget, state in window.inputs)
+
+
+def test_builds_with_the_form_values_and_without_popups(window, fake, project):
+    build_once(window, fake)
+    args, given = fake.calls[0]
+    assert args.project_root == str(project)
+    assert args.python_version is None
+    assert given["groups"] == ["gui"]
+    assert given["prune_winpython"] is True
+    assert given["no_popup"] is True
+
+
+def test_shows_the_result_of_a_successful_build(window, fake):
+    build_once(window, fake)
+    assert text_of(window.result_text) == (
+        "Output:\nD:\\out\\sample.zip\n\nSHA-256:\nABC123"
+    )
+    assert window.open_folder_button.winfo_manager() == "pack"
+    assert window.copy_sha_button.winfo_manager() == "pack"
+    assert window.open_log_button.winfo_manager() == ""
+
+
+def test_copies_the_sha256(window, fake):
+    build_once(window, fake)
+    window.copy_sha_button.invoke()
+    assert window.root.clipboard_get() == "ABC123"
+
+
+def test_shows_the_error_of_a_failed_build(window, fake):
+    build_once(window, fake, code=1)
+    assert text_of(window.result_text).startswith("Failed: boom")
+    assert window.open_folder_button.winfo_manager() == ""
+
+
+def test_can_build_again_in_the_same_window(window, fake):
+    build_once(window, fake, code=1)
+    build_once(window, fake)
+    assert len(fake.calls) == 2
+    assert text_of(window.log_text) == "building"
+    assert text_of(window.result_text).startswith("Output:")
+
+
+def test_asks_before_closing_during_a_build(window, closed, monkeypatch):
+    answers = iter([False, True])
+    monkeypatch.setattr(app.messagebox, "askokcancel", lambda *a, **k: next(answers))
+    window.start_build()
+    window.close()
+    assert closed == []
+    window.close()
+    assert closed == [True]
+
+
+def test_closes_without_asking_when_no_build_is_running(window, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("asked")
+
+    monkeypatch.setattr(app.messagebox, "askokcancel", fail)
+    window.close()
+    assert not window.root.winfo_exists()
