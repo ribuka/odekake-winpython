@@ -36,6 +36,9 @@ def resolve_initial_dir(value: str | None) -> str | None:
     return os.path.abspath(path)
 
 
+PROJECT_DIALOG_TITLE = "Select the folder of the uv project to pack (the folder that contains pyproject.toml)"
+
+
 def select_project_folder(initial_dir: str | None) -> str | None:
     """Shows the folder selection dialog. Returns None if cancelled. If initial_dir is given, the dialog opens there."""
     try:
@@ -54,7 +57,7 @@ def select_project_folder(initial_dir: str | None) -> str | None:
         root.update()
         selected = filedialog.askdirectory(
             parent=root,
-            title="Select the folder of the uv project to pack (the folder that contains pyproject.toml)",
+            title=PROJECT_DIALOG_TITLE,
             initialdir=initial_dir or None,
             mustexist=True,
         )
