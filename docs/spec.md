@@ -8,7 +8,7 @@
 ほかの情報は、次の場所にある。
 
 - 利用者向けの使い方、オプションと設定の一覧: README.md
-- 細かな挙動: コード(`build_offline.py`, `odekake\*.py`)とテスト(`tests\`)
+- 細かな挙動: コード(`src\odekake\*.py`)とテスト(`tests\`)
 - 作業の経緯、確認の記録、未着手の課題: GitHub の issue と PR、git 履歴
 
 表記:
@@ -103,7 +103,7 @@
 ## WinPython と Python バージョン
 
 - 使うのは WinPython の **dot** 版(最小構成)。
-- 版は、Python のマイナー番号ごとに1つのリリースに固定する(`build_offline.py` の `WINPYTHON_TABLE`)。
+- 版は、Python のマイナー番号ごとに1つのリリースに固定する(`src\odekake\cli.py` の `WINPYTHON_TABLE`)。
   - 選ぶ規則: その版の dot の .zip があり、SHA-256 を2か所(GitHub API の digest と https://winpython.github.io/md5_sha1.txt)で確かめられる、いちばん新しい安定版リリース。
   - 各マイナー系で、WinPython にある最新のパッチ版を同梱する。`.python-version` が `3.12.2` でも、3.12.10 を使う。パッチ版そのものの同梱は issue #5。
   - URL は規則から組み立てず、完全な形で持つ。タグ名(`17.12.20260522/WinPython`、`16.6.20250620final` など)がリリース名とも日付とも一致せず、ファイル名の大文字小文字(`WinPython64-` / `Winpython64-`)もリリースによって違うため。
@@ -153,7 +153,7 @@
 
 ## WinPython の不要なファイルの削除(prune_winpython)
 
-- 目的は容量の削減ではなく、展開したときに目に入るノイズを減らすこと。対象は WinPython の最上位の階層だけ。削除するものは `build_offline.py` の `PRUNE_TARGETS`。
+- 目的は容量の削減ではなく、展開したときに目に入るノイズを減らすこと。対象は WinPython の最上位の階層だけ。削除するものは `src\odekake\cli.py` の `PRUNE_TARGETS`。
 - スクリプトの既定値は false のまま、コミットする `config\settings.toml` で true にする。真偽値を「既定が false になる向き」で名付ける決まりを崩さずに、通常は削除するため。
 
 ## 設定
@@ -180,7 +180,7 @@
 
 - 実装は Python 3.11 以上(`tomllib` を使うため)。インタープリターは uv が用意する。ビルドにはもともと uv が必須なので、利用者が Python を別に入れる必要がない。
 - 実行時の依存は loguru だけ。ほかは標準ライブラリで書く。
-- `build-offline.bat` は `uv run --project "%~dp0." ...` で起動し、成功・失敗にかかわらず毎回 `pause` する。ダブルクリックで実行するため。`.` を足す理由は「確かめた事実」の .bat の項を参照。
+- `build-offline.bat` は `uv run --project "%~dp0." --no-dev python -m odekake` で起動し、成功・失敗にかかわらず毎回 `pause` する。ダブルクリックで実行するため。`.` を足す理由は「確かめた事実」の .bat の項を参照。
 - GUI はフォルダ選択(tkinter)と、終了時のポップアップだけ。ほかの設定は設定ファイルと引数で行う。
   - ポップアップは、`ctypes` で Win32 の `MessageBoxW` を呼び、最前面に出す。tkinter に頼らない。
   - tkinter が使えない Python で起動したときは、ダイアログを出さずに「`--project-root` を指定すること」というエラーで止める。
@@ -192,6 +192,18 @@
 - 動作確認の import は `python -I` で行う。カレントフォルダを sys.path に入れず、`.pth` を経由して import できることを確かめるため。
 - 作業用フォルダ `.build\work\` は、成功したら消し、失敗したら調査用に残す。
 - 画面とログの文言、コードのコメント、テスト名は英語にする(issue #17)。`docs\` と README は日本語。
+
+## このツール自体の構成(src 構成、issue #43)
+
+- コードは `src\odekake\` に置き、hatchling で editable にインストールして動かす。入口は `src\odekake\cli.py` で、`python -m odekake` で起動する。
+  - 理由: 対象プロジェクトに求める構成(`[build-system]` を持ち、コードが `src\` にある)と同じにするため。テストが、リポジトリのフォルダではなく、インストールされたパッケージを import するようにするため。`.agents/docs/common/` が src 構成を前提に書かれているため。
+  - 版はルートの `VERSION` から hatchling が読む(`importlib.metadata.version("odekake-winpython")` で読める)。以前の `pyproject.toml` の `version = "0"`(使わない値)はなくした。
+- `.build\`、`logs\`、`config\` はリポジトリのルートに置き、ルートは `cli.py` の場所から3つ上として求める。これは editable のインストールが前提で、`site-packages` にコピーするインストールでは、ルートを指さなくなる。このツールは clone したフォルダから `.bat` / `uv run` で動かすもの(`uv run` はプロジェクトを editable で入れる)なので、この前提を認める。
+- 採らなかった案:
+  - uv_build: 動的な版を読めず、`VERSION` と別に版を書くことになるため。
+  - インストールしない src 構成: 入口とテストで `sys.path` に `src` を足す細工が要り、src 構成にする利点がないため。
+  - `[project.scripts]` の exe: `python -m odekake` で足りるため。
+  - ルートに `build_offline.py` を互換の入口として残すこと: このリポジトリの外に、この入口に依存するものがないため。
 
 ## Python への移行(issue #22)
 
@@ -207,7 +219,7 @@
 - pytest で書く。CI(`.github/workflows/ci.yml`)は ubuntu で動く。Windows でしか動かない処理に依存するテストは skip する。ほかのテストは ubuntu でも通るように書く。
 - テストはネットワークを使わない。git はローカルに作ったリポジトリにだけ使う。
 - `get_project_files` のテストは、`GIT_CONFIG_GLOBAL` を空のファイルに、`GIT_CONFIG_NOSYSTEM=1` にして呼ぶ。利用者のグローバルな除外設定などに、結果が左右されないようにするため。
-- `odekake\` のモジュールは `from odekake import log` として `log.write_log` / `log.run` を呼ぶ。テストで差し替えられるようにするため。
+- `src\odekake\` のモジュールは `from odekake import log` として `log.write_log` / `log.run` を呼ぶ。テストで差し替えられるようにするため。
 
 ---
 

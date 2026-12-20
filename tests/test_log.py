@@ -1,4 +1,4 @@
-"""Tests for odekake/log.py. External commands are run with the Python running the tests."""
+"""Tests for src/odekake/log.py. External commands are run with the Python running the tests."""
 
 import re
 import sys

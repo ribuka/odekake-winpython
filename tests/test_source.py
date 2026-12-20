@@ -5,8 +5,7 @@ import zipfile
 
 import pytest
 
-import build_offline
-from odekake import BuildError, log
+from odekake import BuildError, cli, log
 from odekake.project import get_project_files
 from odekake.source import (
     assert_internal_path_dependencies,
@@ -114,12 +113,12 @@ def test_remote_subfolder_is_rejected_before_fetch(repository, tmp_path, monkeyp
     work.mkdir()
     marker = work / "previous-failure"
     marker.write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(build_offline, "WORK_DIR", str(work))
-    args, given = build_offline.parse_arguments(
+    monkeypatch.setattr(cli, "WORK_DIR", str(work))
+    args, given = cli.parse_arguments(
         ["--project-root", str(subfolder), "--source", "remote"]
     )
     with pytest.raises(BuildError, match="repository top level"):
-        build_offline.Build(args, given).run()
+        cli.Build(args, given).run()
     assert marker.read_text() == "keep"
 
 
@@ -229,7 +228,7 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: 
         expected = git(root, "rev-parse", "HEAD")
         (root / "ignored").write_text("ignored", encoding="utf-8")
     work = tmp_path / "work"
-    monkeypatch.setattr(build_offline, "WORK_DIR", str(work))
+    monkeypatch.setattr(cli, "WORK_DIR", str(work))
     monkeypatch.setattr(log, "open_log_file", lambda *args: None)
     original_run = log.run
     uv_roots = []
@@ -266,9 +265,7 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: 
         return ""
 
     monkeypatch.setattr(log, "run", run)
-    monkeypatch.setattr(
-        build_offline.winpython, "get_winpython_archive", lambda *args: "unused"
-    )
+    monkeypatch.setattr(cli.winpython, "get_winpython_archive", lambda *args: "unused")
 
     def expand(archive, destination, work_dir):
         from pathlib import Path
@@ -277,9 +274,9 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: 
         (destination / "python/Lib/site-packages").mkdir(parents=True)
         (destination / "python/python.exe").write_bytes(b"test")
 
-    monkeypatch.setattr(build_offline.winpython, "expand_winpython", expand)
-    monkeypatch.setattr(build_offline.ziputil, "get_system_tar_path", lambda: "unused")
-    args, given = build_offline.parse_arguments(
+    monkeypatch.setattr(cli.winpython, "expand_winpython", expand)
+    monkeypatch.setattr(cli.ziputil, "get_system_tar_path", lambda: "unused")
+    args, given = cli.parse_arguments(
         [
             "--project-root",
             str(root),
@@ -290,7 +287,7 @@ def test_build_uses_selected_source_for_metadata_dependencies_and_zip(  # noqa: 
             "--no-popup",
         ]
     )
-    build = build_offline.Build(args, given)
+    build = cli.Build(args, given)
     build.run()
     source_root = str(work / "source") if mode == "remote" else str(root)
     assert uv_roots == [source_root, source_root]
@@ -333,9 +330,9 @@ def test_worktree_validation_failure_preserves_previous_work(
     work.mkdir()
     marker = work / "previous-failure"
     marker.write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(build_offline, "WORK_DIR", str(work))
+    monkeypatch.setattr(cli, "WORK_DIR", str(work))
     monkeypatch.setattr(log, "open_log_file", lambda *args: None)
-    args, given = build_offline.parse_arguments(
+    args, given = cli.parse_arguments(
         [
             "--project-root",
             str(root),
@@ -346,7 +343,7 @@ def test_worktree_validation_failure_preserves_previous_work(
         ]
     )
     with pytest.raises(BuildError, match="Output folder not found"):
-        build_offline.Build(args, given).run()
+        cli.Build(args, given).run()
     assert marker.read_text() == "keep"
 
 
@@ -404,8 +401,8 @@ def test_dirty_build_stops_before_preparation(repository, tmp_path, monkeypatch,
     def unexpected(*args, **kwargs):
         pytest.fail("Dirty worktree reached build preparation")
 
-    monkeypatch.setattr(build_offline, "prepare_work_folder", unexpected)
-    monkeypatch.setattr(build_offline.winpython, "get_winpython_archive", unexpected)
-    args, given = build_offline.parse_arguments(["--project-root", str(target)])
+    monkeypatch.setattr(cli, "prepare_work_folder", unexpected)
+    monkeypatch.setattr(cli.winpython, "get_winpython_archive", unexpected)
+    args, given = cli.parse_arguments(["--project-root", str(target)])
     with pytest.raises(BuildError, match="Changed files: 1"):
-        build_offline.Build(args, given).run()
+        cli.Build(args, given).run()

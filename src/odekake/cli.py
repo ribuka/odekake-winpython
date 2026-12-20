@@ -1,4 +1,4 @@
-"""Packs a uv project into a ZIP bundled with WinPython, for use on offline machines.
+"""Command line entry point: packs a uv project into a ZIP bundled with WinPython, for use on offline machines.
 
 See docs/spec.md for design notes.
 Settings priority: arguments > config\\settings.local.toml > config\\settings.toml > defaults
@@ -100,7 +100,8 @@ ENV_OVERRIDES = {
     "PYTHONUTF8": "1",
 }
 
-REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+# src\odekake\cli.py -> the repository root. Needs the editable install that uv run makes (see docs/spec.md).
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD_DIR = os.path.join(REPO_ROOT, ".build")
 WORK_DIR = os.path.join(BUILD_DIR, "work")
 LOG_DIR = os.path.join(REPO_ROOT, "logs")
@@ -595,7 +596,3 @@ def main(argv: list[str]) -> int:  # noqa: C901, PLR0912
             else:
                 os.environ[key] = value
     return exit_code
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

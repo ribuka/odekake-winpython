@@ -1,4 +1,4 @@
-"""Tests for odekake/gui.py. No dialogs are shown; only the start folder resolution (resolve_initial_dir) is tested."""
+"""Tests for src/odekake/gui.py. No dialogs are shown; only the start folder resolution (resolve_initial_dir) is tested."""
 
 import os
 import sys

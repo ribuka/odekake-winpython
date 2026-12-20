@@ -1,4 +1,4 @@
-"""Implementation modules of odekake-winpython. Used by build_offline.py; not meant to be run on their own."""
+"""Implementation modules of odekake-winpython. Used by odekake.cli; not meant to be run on their own."""
 
 import os
 import shutil

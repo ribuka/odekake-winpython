@@ -1,4 +1,4 @@
-"""Tests for odekake/project.py. get_project_files is tested with git repositories created in a temporary folder."""
+"""Tests for src/odekake/project.py. get_project_files is tested with git repositories created in a temporary folder."""
 
 import os
 import subprocess

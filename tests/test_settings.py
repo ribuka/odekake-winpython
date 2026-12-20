@@ -1,12 +1,12 @@
-"""Tests for odekake/settings.py. Writes settings.toml / settings.local.toml into a temporary folder and calls the functions."""
+"""Tests for src/odekake/settings.py. Writes settings.toml / settings.local.toml into a temporary folder and calls the functions."""
 
 import os
 
 import pytest
 from conftest import write_text
 
-from build_offline import OPTION_NAMES, SETTING_DEFAULTS, SETTING_TYPES, parse_arguments
 from odekake import BuildError
+from odekake.cli import OPTION_NAMES, SETTING_DEFAULTS, SETTING_TYPES, parse_arguments
 from odekake.settings import get_effective_settings, read_settings_file
 
 
