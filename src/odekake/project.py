@@ -3,6 +3,7 @@
 import os
 import re
 import tomllib
+from dataclasses import dataclass
 
 from odekake import BuildError, log
 
@@ -21,7 +22,12 @@ def read_pyproject(path: str) -> dict:
 
     Returns {'name': str | None, 'version': str | None, 'dynamic': list[str]}.
     """
-    project = read_toml(path, "pyproject.toml").get("project", {})
+    return parse_pyproject(read_toml(path, "pyproject.toml"))
+
+
+def parse_pyproject(data: dict) -> dict:
+    """Takes name / version / dynamic from [project] of a parsed pyproject.toml (see read_pyproject)."""
+    project = data.get("project", {})
     if not isinstance(project, dict):
         project = {}
     name = project.get("name")
@@ -36,17 +42,83 @@ def read_pyproject(path: str) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class DependencyChoices:
+    """The dependency groups and extras a project offers.
+
+    default_groups holds the groups in [tool.uv] default-groups (all of them for "all").
+    """
+
+    groups: tuple[str, ...]
+    extras: tuple[str, ...]
+    default_groups: frozenset[str]
+
+
+def _table_keys(table: object) -> tuple[str, ...]:
+    return (
+        tuple(key for key in table if isinstance(key, str))
+        if isinstance(table, dict)
+        else ()
+    )
+
+
+def get_dependency_choices(data: dict) -> DependencyChoices:
+    """Lists [dependency-groups], [project.optional-dependencies], and [tool.uv] default-groups.
+
+    Parameters
+    ----------
+    data
+        The parsed pyproject.toml. Tables of the wrong type count as empty.
+    """
+    groups = _table_keys(data.get("dependency-groups"))
+    project = data.get("project")
+    extras = (
+        _table_keys(project.get("optional-dependencies"))
+        if isinstance(project, dict)
+        else ()
+    )
+    tool = data.get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    default = uv.get("default-groups") if isinstance(uv, dict) else None
+    if default == "all":
+        default_groups = frozenset(groups)
+    elif isinstance(default, list):
+        default_groups = frozenset(g for g in default if isinstance(g, str))
+    else:
+        default_groups = frozenset()
+    return DependencyChoices(groups, extras, default_groups)
+
+
 def get_project_version(root: str, pyproject: dict) -> str:
+    """Returns the version in pyproject.toml, or the one in the VERSION file when it is dynamic."""
+    version_file = os.path.join(root, "VERSION")
+    text = None
+    if not pyproject["version"] and os.path.isfile(version_file):
+        with open(version_file, encoding="utf-8-sig") as f:
+            text = f.read()
+    return decide_project_version(pyproject, text, version_file)
+
+
+def decide_project_version(
+    pyproject: dict, version_text: str | None, version_file: str
+) -> str:
+    """Decides the version from pyproject (see read_pyproject) and the text of the VERSION file.
+
+    Parameters
+    ----------
+    version_text
+        The content of the VERSION file, or None when there is none.
+    version_file
+        Where the VERSION file is, for the error messages.
+    """
     if pyproject["version"]:
         return pyproject["version"]
     if "version" in pyproject["dynamic"]:
-        version_file = os.path.join(root, "VERSION")
-        if not os.path.isfile(version_file):
+        if version_text is None:
             raise BuildError(
                 f"version in pyproject.toml is dynamic, but there is no VERSION file: {version_file}"
             )
-        with open(version_file, encoding="utf-8-sig") as f:
-            version = f.read().strip()
+        version = version_text.strip()
         if not version or "\n" in version or "\r" in version:
             raise BuildError(
                 f"The VERSION file must contain the version on a single line: {version_file}"
@@ -57,9 +129,42 @@ def get_project_version(root: str, pyproject: dict) -> str:
     )
 
 
-def _minor_of(raw: str) -> str | None:
+def minor_of(raw: str) -> str | None:
+    """Returns the minor version (such as 3.13) in a version string, or None if there is none."""
     m = re.search(r"(\d+)\.(\d+)", raw)
     return f"{m.group(1)}.{m.group(2)}" if m else None
+
+
+def first_python_version(text: str) -> str | None:
+    """Returns the version in the text of a .python-version file: the first line that is not empty or a comment."""
+    lines = [line.strip() for line in text.splitlines()]
+    return next((line for line in lines if line and not line.startswith("#")), None)
+
+
+def decide_python_minor(
+    from_argument: str | None, from_file: str | None, from_settings: str | None
+) -> tuple[str, str, str]:
+    """Decides the Python minor version without logging (see get_python_minor).
+
+    Returns
+    -------
+    tuple of str
+        The minor version (such as 3.13), where it came from, and the value as written.
+    """
+    if from_argument:
+        source, raw = "argument --python-version", from_argument
+    elif from_file:
+        source, raw = ".python-version", from_file
+    elif from_settings:
+        source, raw = "python_version in the settings file", from_settings
+    else:
+        raise BuildError(
+            ".python-version not found. Specify the version with python_version (--python-version), such as 3.13."
+        )
+    minor = minor_of(raw)
+    if not minor:
+        raise BuildError(f"Cannot read the Python version ({source}): '{raw}'")
+    return minor, source, raw
 
 
 def get_python_minor(
@@ -73,28 +178,11 @@ def get_python_minor(
     pv_file = os.path.join(root, ".python-version")
     if os.path.isfile(pv_file):
         with open(pv_file, encoding="utf-8-sig") as f:
-            lines = [line.strip() for line in f]
-        from_file = next(
-            (line for line in lines if line and not line.startswith("#")), None
-        )
+            from_file = first_python_version(f.read())
 
-    if from_argument:
-        source, raw = "argument --python-version", from_argument
-    elif from_file:
-        source, raw = ".python-version", from_file
-    elif from_settings:
-        source, raw = "python_version in the settings file", from_settings
-    else:
-        raise BuildError(
-            ".python-version not found. Specify the version with python_version (--python-version), such as 3.13."
-        )
-
-    minor = _minor_of(raw)
-    if not minor:
-        raise BuildError(f"Cannot read the Python version ({source}): '{raw}'")
-
+    minor, source, raw = decide_python_minor(from_argument, from_file, from_settings)
     if from_argument and from_file:
-        file_minor = _minor_of(from_file)
+        file_minor = minor_of(from_file)
         if file_minor and file_minor != minor:
             log.write_log(
                 f"Warning: using Python {minor} as specified by argument --python-version, "

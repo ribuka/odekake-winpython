@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from typing import Literal, overload
 
 from loguru import logger
@@ -31,17 +32,41 @@ def _console_format(record) -> str:
     return f"<{tag}>{{message}}</{tag}>\n" if tag else "{message}\n"
 
 
-def start() -> None:
-    """Sets up loguru: the console (stderr) and the in-memory buffer that open_log_file writes to the log file."""
-    global _buffer_sink_id
+def start(on_line: Callable[[str, str | None], None] | None = None) -> None:
+    """Sets up loguru for one run, forgetting the log file and buffered lines of an earlier run.
+
+    Parameters
+    ----------
+    on_line
+        Called with each line and its color (see write_log), such as to show the log in a window.
+        It may be called from any thread.
+
+    Notes
+    -----
+    Logs to the console (stderr) when there is one: under pythonw, sys.stderr is None.
+    Lines are buffered in memory until open_log_file writes them to the log file.
+    """
+    global _buffer_sink_id, _path
     logger.remove()
-    # Colors only on a console. loguru's own detection colors redirected output too on Windows.
-    logger.add(
-        sys.stderr,
-        format=_console_format,
-        level="INFO",
-        colorize=sys.stderr.isatty(),
-    )
+    _path = None
+    _buffer.clear()
+    if sys.stderr is not None:
+        # Colors only on a console. loguru's own detection colors redirected output too on Windows.
+        logger.add(
+            sys.stderr,
+            format=_console_format,
+            level="INFO",
+            colorize=sys.stderr.isatty(),
+        )
+    if on_line is not None:
+        callback = on_line
+        logger.add(
+            lambda message: callback(
+                message.record["message"], message.record["extra"].get("color")
+            ),
+            format="{message}",
+            level="INFO",
+        )
     _buffer_sink_id = logger.add(_buffer.append, format=_FILE_FORMAT, level="INFO")
 
 
