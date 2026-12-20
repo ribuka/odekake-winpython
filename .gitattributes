@@ -6,3 +6,4 @@
 /.gitattributes export-ignore
 /.claude/ export-ignore
 /.githooks/ export-ignore
+*.bat text eol=crlf

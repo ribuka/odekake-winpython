@@ -203,7 +203,7 @@
 - `build-offline-gui.bat` は、コンソールで `uv sync` をしてから、`start` で `uvw run --no-sync pythonw -m odekake --gui` を起動して閉じる(利用者が「ウィンドウだけ」を希望した)。
   - uv の段階の失敗は、コンソールに出して `pause` する。Python が動き出してからの失敗(設定ファイルの誤り、引数の誤り、tkinter がない)は、メッセージボックスに出し、`logs\` にも書く。ウィンドウのプロセスのコンソールは見えないため。
   - .bat なので、起動時にコンソールが一瞬出る。これは認めた。完全に出さないには .lnk か VBScript が要るが、.lnk は個人のパスを含み、VBScript は Windows で廃止が進んでいるので採らない。
-  - `build-offline-gui.bat` は CRLF で書く。LF の .bat では、`goto` とラベルが正しく動かないことがあるため。(推測)
+  - `.bat` は、`.gitattributes` の `*.bat text eol=crlf` で、git の設定によらず CRLF で取り出す。LF の .bat では、`goto` とラベルが正しく動かないことがあるため。(推測)
 - ビルドは、CLI と同じ `cli.execute` を別スレッドで呼ぶ。ウィンドウはフォームの値をすべて引数として渡すだけにし、優先順位、検証、エラー文言を CLI と共有する。ウィンドウでのビルドは常にポップアップなしで、結果はウィンドウに出す。
   - Python の版だけは、Auto のとき引数として渡さない。渡すと `.python-version` より優先されてしまうため。
 - 依存グループの一覧:
