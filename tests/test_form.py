@@ -2,7 +2,9 @@
 
 import argparse
 import dataclasses
+import json
 import subprocess
+import sys
 
 import pytest
 from conftest import write_text
@@ -260,6 +262,21 @@ class TestReadProjectSummaryFromTheRemoteBranch:
             ),
         )
 
+    def test_falls_back_to_the_working_tree_when_the_ref_has_no_pyproject(
+        self, fetched_project
+    ):
+        empty_tree = git(fetched_project, "mktree")
+        commit = git(fetched_project, "commit-tree", empty_tree, "-m", "Empty")
+        git(fetched_project, "update-ref", "refs/remotes/origin/empty", commit)
+        summary = form.read_project_summary(
+            str(fetched_project), "remote", "origin/empty", None
+        )
+        assert summary.choices.groups == ("dev", "gui")
+        assert summary.description == "sample · 1.0 · Python 3.13 (.python-version)"
+        assert summary.warnings == (
+            "Showing the working tree: pyproject.toml not found in origin/empty",
+        )
+
     def test_falls_back_to_the_working_tree_in_a_subfolder(self, fetched_project):
         sub = fetched_project / "sub"
         write_text(sub / "pyproject.toml", '[project]\nname = "sub"\nversion = "3"\n')
@@ -414,13 +431,42 @@ class TestCommandArguments:
         ("", '""'),
         ("D:\\my work\\sample", '"D:\\my work\\sample"'),
         ("a&b", '"a&b"'),
+        ("C:\\build projects\\", '"C:\\build projects\\\\"'),
+        ("C:\\a b\\\\", '"C:\\a b\\\\\\\\"'),
         ("docs/**", "docs/**"),
         ("origin/main", "origin/main"),
     ],
-    ids=["empty", "space", "ampersand", "glob", "plain"],
+    ids=[
+        "empty",
+        "space",
+        "ampersand",
+        "trailing backslash",
+        "two trailing backslashes",
+        "glob",
+        "plain",
+    ],
 )
 def test_quotes_only_the_arguments_that_need_it(argument, expected):
     assert form.quote_argument(argument) == expected
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows argument parsing")
+def test_a_windows_program_reads_the_quoted_arguments_back():
+    """The arguments after a quoted path that ends with a backslash stay separate."""
+    argv = [
+        "--project-root",
+        "C:\\build projects\\",
+        "--groups",
+        "",
+        "--exclude",
+        "a&b",
+    ]
+    command = (
+        f'"{sys.executable}" -c "import json, sys; print(json.dumps(sys.argv[1:]))" '
+        + " ".join(form.quote_argument(a) for a in argv)
+    )
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert json.loads(result.stdout) == argv
 
 
 def test_formats_the_command_line():

@@ -867,7 +867,12 @@ def open_window(args: argparse.Namespace, cfg: settings.Settings) -> None:
             "tkinter is not available in this Python, so the window cannot be shown. "
             "Specify the folder with --project-root."
         ) from e
-    app.run(args, cfg)
+    try:
+        app.run(args, cfg)
+    except app.tk.TclError as e:
+        # Such as when Tk cannot start (its library is missing). Errors in the callbacks of an open
+        # window do not get here: the window shows them itself (app.BuildWindow.report_callback_exception).
+        raise BuildError(f"Cannot open the window: {e}") from e
 
 
 def run_window(args: argparse.Namespace, cfg: settings.Settings) -> int:

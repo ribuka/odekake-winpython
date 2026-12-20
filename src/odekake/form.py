@@ -194,20 +194,32 @@ def _ref_reader(root: str, remote_ref: str) -> Callable[[str], str | None]:
     return read
 
 
-def _choose_reader(
+PROJECT_FILES = ("pyproject.toml", "VERSION", ".python-version")
+
+
+def _read_files(read: Callable[[str], str | None]) -> dict[str, str | None]:
+    return {name: read(name) for name in PROJECT_FILES}
+
+
+def _read_project_files(
     root: str, source: str, remote_ref: str
-) -> tuple[Callable[[str], str | None], str, list[str]]:
-    """Returns the file reader, the note for the description, and warnings."""
+) -> tuple[dict[str, str | None], str, list[str]]:
+    """Reads PROJECT_FILES (None for a missing file) and returns them, the note for the description, and warnings.
+
+    For source remote, reads the last fetched ref. When it cannot be read or has no pyproject.toml,
+    reads the working tree instead with the reason as a warning. A missing VERSION or .python-version
+    in the ref is not a reason: reading those from the working tree would mix the two sources.
+    """
     if source == "remote":
         try:
-            return (
-                _ref_reader(root, remote_ref),
-                f" (as of the last fetch of {remote_ref})",
-                [],
-            )
+            files = _read_files(_ref_reader(root, remote_ref))
+            if files["pyproject.toml"] is None:
+                raise BuildError(f"pyproject.toml not found in {remote_ref}")
+            return files, f" (as of the last fetch of {remote_ref})", []
         except BuildError as e:
-            return _read_worktree_file(root), "", [f"Showing the working tree: {e}"]
-    return _read_worktree_file(root), "", []
+            warning = f"Showing the working tree: {e}"
+            return _read_files(_read_worktree_file(root)), "", [warning]
+    return _read_files(_read_worktree_file(root)), "", []
 
 
 def _parse_toml(text: str) -> dict:
@@ -228,7 +240,7 @@ def read_project_summary(
         The target project folder ("" when not chosen yet).
     source, remote_ref
         As the settings. For "remote", the files are read from refs/remotes/<remote_ref> as last fetched;
-        when that cannot be read, from the working tree with a warning.
+        when that cannot be read or has no pyproject.toml, from the working tree with a warning.
     python_setting
         python_version of the settings files, used when there is no .python-version (same as the build).
     """
@@ -236,8 +248,8 @@ def read_project_summary(
         return ProjectSummary()
     if not os.path.isdir(root):
         return ProjectSummary(warnings=(f"Folder not found: {root}",))
-    read, note, warnings = _choose_reader(root, source, remote_ref)
-    pyproject_text = read("pyproject.toml")
+    files, note, warnings = _read_project_files(root, source, remote_ref)
+    pyproject_text = files["pyproject.toml"]
     if pyproject_text is None:
         return ProjectSummary(warnings=(*warnings, "pyproject.toml not found"))
     try:
@@ -253,12 +265,12 @@ def read_project_summary(
         warnings.append("pyproject.toml has no name in [project].")
     try:
         parts.append(
-            project.decide_project_version(pyproject, read("VERSION"), "VERSION")
+            project.decide_project_version(pyproject, files["VERSION"], "VERSION")
         )
     except BuildError as e:
         warnings.append(str(e))
     python = ""
-    python_version_text = read(".python-version")
+    python_version_text = files[".python-version"]
     try:
         minor, source_name, _raw = project.decide_python_minor(
             None,
@@ -353,9 +365,14 @@ def command_arguments(values: FormValues) -> list[str]:
 
 
 def quote_argument(argument: str) -> str:
-    """Quotes an argument for cmd.exe when it is empty, or has a space or a character such as &."""
+    r"""Quotes an argument for cmd.exe when it is empty, or has a space or a character such as &.
+
+    Backslashes at the end are doubled inside the quotes: Windows programs read \" as an escaped quote,
+    so "C:\a b\" would take in the arguments after it.
+    """
     if not argument or any(c.isspace() or c in _CMD_SPECIAL for c in argument):
-        return f'"{argument}"'
+        trailing = len(argument) - len(argument.rstrip("\\"))
+        return '"' + argument + "\\" * trailing + '"'
     return argument
 
 

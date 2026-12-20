@@ -164,6 +164,21 @@ def test_open_window_explains_that_tkinter_is_missing(monkeypatch):
         cli.open_window(args, cfg)
 
 
+def test_open_window_reports_that_tk_cannot_start(monkeypatch):
+    tkinter = pytest.importorskip("tkinter")
+    from odekake import app
+
+    def fail(args, cfg):
+        raise tkinter.TclError("Can't find a usable init.tcl")
+
+    monkeypatch.setattr(app, "run", fail)
+    args, given = cli.parse_arguments([])
+    with pytest.raises(
+        BuildError, match="Cannot open the window: Can't find a usable init.tcl"
+    ):
+        cli.open_window(args, cli.load_settings(args, given))
+
+
 class TestExecute:
     @pytest.fixture
     def environment(self, monkeypatch):
