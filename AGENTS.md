@@ -11,6 +11,7 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - `src/odekake/cli.py`: Command line entry point (arguments and the build flow). `src/odekake/__main__.py` calls it.
 - `src/odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
 - `pyproject.toml` / `uv.lock`: The tool's own Python requirement and dependencies (runtime: loguru; dev: pytest, ruff, ty).
+- `.python-version`: The Python version that `uv run` (the `.bat`, local runs, and CI) uses to run the tool.
 - `config/settings.toml`: Shared default settings. Per-user overrides go in `config/settings.local.toml` (gitignored).
 - `tests/test_*.py`: pytest unit tests.
 - `.github/workflows/ci.yml`: CI (ruff check, ty check, and pytest on Ubuntu) for pull requests.
@@ -58,10 +59,6 @@ A general-purpose Python script (Windows only) that packages any uv project into
 - Commit messages: [.agents/docs/common/commit.md](.agents/docs/common/commit.md)
 - Before committing, check that no personal information is included: user names, email addresses, local paths (e.g. `C:\Users\...`), machine names, or tokens.
 - Do not put personal paths in `config/settings.toml`: it is committed. Put them in `config/settings.local.toml`, which is gitignored.
-
-### Pull request
-
-- When creating a pull request, read `.agents/docs/pull-request.md` and follow it.
 
 ## Temporary files
 
