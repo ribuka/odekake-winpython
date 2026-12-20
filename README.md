@@ -11,6 +11,7 @@ git clone https://github.com/ribuka/odekake-winpython.git
 cd odekake-winpython
 # 対象プロジェクトの ZIP を作る(初回は WinPython をダウンロードします)
 # build-offline.bat をダブルクリックすると、フォルダ選択ダイアログで対象を選べます
+# build-offline-gui.bat をダブルクリックすると、依存グループや設定を選べるウィンドウが開きます
 .\build-offline.bat --project-root <対象プロジェクトのフォルダ>
 # 出力先(既定はダウンロードフォルダ)と SHA-256 が、最後に表示されます
 ```
