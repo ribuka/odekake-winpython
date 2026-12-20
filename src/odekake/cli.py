@@ -16,6 +16,7 @@ import sys
 import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import NoReturn
 
 from odekake import (
     BuildError,
@@ -63,7 +64,8 @@ PRUNE_TARGETS = [
 ]
 
 # Setting keys and their types (see settings.SettingType), and the argument name of each key.
-# initial_dir is for settings files only and has no argument (use --project-root to specify the folder by argument).
+# initial_dir and startup_ui are for settings files only and have no argument
+# (use --project-root to specify the folder, and --gui to open the window, by argument).
 SETTING_TYPES: dict[str, settings.SettingType] = {
     "source": ("worktree", "remote"),
     "remote_ref": "string",
@@ -80,10 +82,14 @@ SETTING_TYPES: dict[str, settings.SettingType] = {
     "virus_scan": "bool",
     "no_popup": "bool",
     "initial_dir": "string",
+    "startup_ui": ("folder_dialog", "window"),
 }
 SETTING_DEFAULTS = {"remote_ref": "origin/main"}
+SETTINGS_FILE_ONLY = ("initial_dir", "startup_ui")
 OPTION_NAMES = {
-    key: "--" + key.replace("_", "-") for key in SETTING_TYPES if key != "initial_dir"
+    key: "--" + key.replace("_", "-")
+    for key in SETTING_TYPES
+    if key not in SETTINGS_FILE_ONLY
 }
 
 # The index that pip mode can install from (the registry in uv.lock). Dependencies from any other index are an error.
@@ -115,9 +121,30 @@ LOG_DIR = os.path.join(REPO_ROOT, "logs")
 # ---------------------------------------------------------------------------
 
 
-def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, dict[str, object]]:
-    """Returns the parsed arguments and, keyed by setting key, the settings given as arguments."""
-    parser = argparse.ArgumentParser(
+class ArgumentsError(Exception):
+    """A command line error, with the usage. Raised instead of exiting when there may be no console to print to."""
+
+
+class _RaisingArgumentParser(argparse.ArgumentParser):
+    """An argument parser that raises ArgumentsError instead of printing to stderr and exiting."""
+
+    def error(self, message: str) -> NoReturn:
+        raise ArgumentsError(f"{self.format_usage()}{self.prog}: error: {message}")
+
+
+def parse_arguments(
+    argv: list[str], raise_errors: bool = False
+) -> tuple[argparse.Namespace, dict[str, object]]:
+    """Returns the parsed arguments and, keyed by setting key, the settings given as arguments.
+
+    Parameters
+    ----------
+    raise_errors
+        Raise ArgumentsError for an invalid argument instead of printing it and exiting
+        (for the window, which may run under pythonw without a console).
+    """
+    parser_class = _RaisingArgumentParser if raise_errors else argparse.ArgumentParser
+    parser = parser_class(
         prog="build-offline",
         allow_abbrev=False,
         description="Packs a uv project into a ZIP bundled with WinPython, for use on offline machines. "
@@ -129,6 +156,11 @@ def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, dict[str, obje
     )
     parser.add_argument(
         "--config-path", help="settings file (default: config\\settings.toml)"
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="open the window to choose the folder and the settings before building",
     )
     help_texts = {
         "source": "build from the worktree or a fetched remote branch (default: worktree)",
@@ -567,18 +599,53 @@ def scan_output(zip_path: str, scanner: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def load_settings(
+    args: argparse.Namespace, given: dict[str, object]
+) -> settings.Settings:
+    """Reads the effective settings: defaults < settings files (args.config_path) < given."""
+    return settings.get_effective_settings(
+        given,
+        args.config_path,
+        SETTING_TYPES,
+        OPTION_NAMES,
+        REPO_ROOT,
+        SETTING_DEFAULTS,
+    )
+
+
 class Build:
     """One run of the build, from the settings to the finished ZIP."""
 
-    def __init__(self, args: argparse.Namespace, given: dict[str, object]):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        given: dict[str, object],
+        cfg: settings.Settings | None = None,
+    ):
+        """Prepares a build.
+
+        Parameters
+        ----------
+        args
+            The parsed arguments; project_root, config_path, and python_version are read.
+        given
+            The settings given as arguments, keyed by setting key.
+        cfg
+            The effective settings when the caller has already read them; read in run otherwise.
+        """
         self.args = args
         self.given = given
+        self.cfg = cfg
         self.start_time = datetime.datetime.now().astimezone()
         self.timestamp = self.start_time.strftime("%Y%m%dT%H%M%S")
         self.no_popup = bool(given.get("no_popup"))
         self.cancelled = False
         # Set at the end of run; read only after run succeeds.
         self.result_text = ""
+        self.zip_path = ""
+        self.sha256 = ""
+        # Set by report_failure when the build fails.
+        self.error_message = ""
 
     def run(self) -> None:
         """Runs the build stages in order. Sets cancelled when no folder is selected."""
@@ -629,15 +696,8 @@ class Build:
         self._finish(zip_path, sha256, size, provenance, scan_record)
 
     def _load_settings(self) -> settings.Settings:
-        """Reads the effective settings and applies no_popup from them."""
-        cfg = settings.get_effective_settings(
-            self.given,
-            self.args.config_path,
-            SETTING_TYPES,
-            OPTION_NAMES,
-            REPO_ROOT,
-            SETTING_DEFAULTS,
-        )
+        """Reads the effective settings (unless given to __init__) and applies no_popup from them."""
+        cfg = self.cfg if self.cfg is not None else load_settings(self.args, self.given)
         self.no_popup = cfg["no_popup"]
         return cfg
 
@@ -696,6 +756,8 @@ class Build:
         log.write_log(f"Elapsed: {elapsed // 60 % 60:02}:{elapsed % 60:02}")
         log.write_log(f"Log: {log.log_path()}")
 
+        self.zip_path = zip_path
+        self.sha256 = sha256
         self.result_text = f"Output:\n{zip_path}\n\nSHA-256:\n{sha256}\n\n{provenance}"
         if scan_record:
             self.result_text += f"\n\nScan record:\n{scan_record}"
@@ -726,6 +788,7 @@ def show_result_popup(build: Build) -> None:
 def report_failure(build: Build, error: BaseException) -> None:
     """Logs a failed build and shows the error in a popup unless popups are off."""
     message = str(error) or type(error).__name__
+    build.error_message = message
     if not log.log_path():
         log.open_log_file(None, LOG_DIR, build.timestamp)
     log.write_log()
@@ -750,16 +813,97 @@ def run_build(build: Build) -> int:
     return 0
 
 
-def main(argv: list[str]) -> int:
-    """Runs a build with the given arguments and returns the exit code."""
-    configure_console()
-    log.start()
-    args, given = parse_arguments(argv)
-    build = Build(args, given)
+def report_startup_failure(message: str, with_traceback: bool) -> None:
+    """Logs an error that keeps the window from opening and shows it in a popup.
 
+    The popup is always shown: under pythonw there is no console to read the error in.
+    """
+    if not log.log_path():
+        timestamp = datetime.datetime.now().astimezone().strftime("%Y%m%dT%H%M%S")
+        log.open_log_file(None, LOG_DIR, timestamp)
+    log.write_log()
+    log.write_log(f"Failed: {message}", color="red")
+    if with_traceback:
+        log.write_log(traceback.format_exc().rstrip(), color="gray")
+    log.write_log(f"Log: {log.log_path()}")
+    gui.show_popup(f"{message}\n\nLog:\n{log.log_path()}", True)
+
+
+def execute(
+    args: argparse.Namespace,
+    given: dict[str, object],
+    cfg: settings.Settings | None = None,
+) -> tuple[int, Build]:
+    """Runs one build with ENV_OVERRIDES applied, and restores the environment afterwards.
+
+    Parameters
+    ----------
+    args, given, cfg
+        See Build.
+
+    Returns
+    -------
+    tuple
+        The exit code (0 on success, 1 on failure) and the finished build.
+    """
+    build = Build(args, given, cfg)
     saved_env = {key: os.environ.get(key) for key in ENV_OVERRIDES}
     set_environment(ENV_OVERRIDES)
     try:
-        return run_build(build)
+        return run_build(build), build
     finally:
         set_environment(saved_env)
+
+
+def open_window(args: argparse.Namespace, cfg: settings.Settings) -> None:
+    """Opens the window (odekake.app) and returns when it is closed."""
+    try:
+        # Imported here, so that tkinter is loaded only when the window is used
+        from odekake import app
+    except ImportError as e:
+        if e.name not in ("tkinter", "_tkinter"):
+            raise
+        raise BuildError(
+            "tkinter is not available in this Python, so the window cannot be shown. "
+            "Specify the folder with --project-root."
+        ) from e
+    app.run(args, cfg)
+
+
+def run_window(args: argparse.Namespace, cfg: settings.Settings) -> int:
+    """Opens the window and returns the exit code: 1 when it cannot be opened."""
+    try:
+        open_window(args, cfg)
+    except BuildError as e:
+        report_startup_failure(str(e), with_traceback=True)
+        return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    """Runs a build, or opens the window, with the given arguments and returns the exit code.
+
+    Without --project-root, startup_ui in the settings decides between the folder selection dialog
+    and the window; --gui always opens the window, with the arguments as its initial values.
+    """
+    configure_console()
+    log.start()
+    window_requested = "--gui" in argv
+    try:
+        args, given = parse_arguments(argv, raise_errors=window_requested)
+    except ArgumentsError as e:
+        report_startup_failure(str(e), with_traceback=False)
+        return 2
+    if args.project_root is not None and not args.gui:
+        return execute(args, given)[0]
+    try:
+        cfg = load_settings(args, given)
+    except BuildError as e:
+        if args.gui:
+            report_startup_failure(str(e), with_traceback=True)
+        else:
+            report_failure(Build(args, given), e)
+        return 1
+    if args.gui or cfg["startup_ui"] == "window":
+        return run_window(args, cfg)
+    return execute(args, given, cfg)[0]
