@@ -14,6 +14,8 @@ import os
 import shutil
 import sys
 import traceback
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from odekake import (
     BuildError,
@@ -182,8 +184,48 @@ def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, dict[str, obje
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Build stages
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Target:
+    """The project to pack, read from the selected source.
+
+    root is the folder the files come from (the clone for source remote).
+    metadata_name is the name in pyproject.toml as written, for importlib.metadata.
+    """
+
+    root: str
+    provenance: str
+    metadata_name: str
+    name: str
+    version: str
+    import_name: str
+    python_minor: str
+
+
+@dataclass(frozen=True)
+class Stage:
+    """The folder where the contents of the ZIP are assembled, with WinPython in it."""
+
+    root: str
+
+    @property
+    def winpython(self) -> str:
+        return os.path.join(self.root, "winpython")
+
+    @property
+    def python_dir(self) -> str:
+        return os.path.join(self.winpython, "python")
+
+    @property
+    def python(self) -> str:
+        return os.path.join(self.python_dir, "python.exe")
+
+    @property
+    def site_packages(self) -> str:
+        return os.path.join(self.python_dir, "Lib", "site-packages")
 
 
 def prepare_work_folder() -> None:
@@ -194,7 +236,340 @@ def prepare_work_folder() -> None:
     os.makedirs(WORK_DIR)
 
 
+def check_target_folder(root: str) -> None:
+    """Checks that the target folder exists, is in a git repository, and git and uv are on PATH."""
+    log.write_log(f"Target project: {root}")
+    if not os.path.isdir(root):
+        raise BuildError(f"Target project folder not found: {root}")
+    for tool in ("git", "uv"):
+        if not shutil.which(tool):
+            raise BuildError(f"{tool} not found. Install it and add it to PATH.")
+    try:
+        inside_git = (
+            log.run(
+                "git",
+                ["-C", root, "rev-parse", "--is-inside-work-tree"],
+                capture=True,
+            ).strip()
+            == "true"
+        )
+    except BuildError:
+        inside_git = False
+    if not inside_git:
+        raise BuildError(
+            "The target project is not a git repository "
+            f"(required because .gitignore decides which files go into the ZIP): {root}"
+        )
+
+
+def prepare_source(root: str, cfg: settings.Settings) -> tuple[str, str]:
+    """Selects the source (the worktree or a clone of the remote branch).
+
+    Returns the folder the files come from and the provenance text for the result.
+    """
+    if cfg["source"] == "remote":
+        source.assert_remote_project_root(root)
+        prepare_work_folder()
+        clone_dir = os.path.join(WORK_DIR, "source")
+        sha = source.clone_remote_source(root, clone_dir, cfg["remote_ref"])
+        root = clone_dir
+        provenance = f"Source: remote / Ref: {cfg['remote_ref']} / Commit: {sha}"
+        log.write_log(provenance)
+    else:
+        sha, clean = source.worktree_provenance(root)
+        provenance = source.worktree_summary(sha, clean)
+    for required in ("pyproject.toml", "uv.lock"):
+        if not os.path.isfile(os.path.join(root, required)):
+            raise BuildError(f"{required} not found in the target project: {root}")
+    if cfg["source"] == "remote":
+        source.assert_internal_path_dependencies(root)
+    return root, provenance
+
+
+def resolve_zip_path(target: Target, cfg: settings.Settings, timestamp: str) -> str:
+    """Returns the path of the ZIP to write, in an output folder that must exist."""
+    out_dir = (
+        settings.resolve_full_path(cfg["output_dir"])
+        if cfg["output_dir"]
+        else gui.get_downloads_folder()
+    )
+    if not os.path.isdir(out_dir):
+        raise BuildError(f"Output folder not found: {out_dir}")
+    zip_path = os.path.join(out_dir, f"{target.name}-{target.version}_{timestamp}.zip")
+    log.write_log(f"Output: {zip_path}")
+    return zip_path
+
+
+def log_build_settings(cfg: settings.Settings) -> None:
+    """Logs the settings that decide the ZIP contents, and the uv version."""
+    log.write_log(
+        f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "
+        f"exclude: [{', '.join(cfg['exclude'])}] / "
+        f"include_export_ignored: {cfg['include_export_ignored']} / prune_winpython: {cfg['prune_winpython']} / "
+        f"installer: {cfg['installer']} / winpython_archive_format: {cfg['winpython_archive_format']}"
+    )
+    log.write_log(f"uv: {' '.join(log.run('uv', ['--version'], capture=True).split())}")
+
+
+def prepare_tar(archive_format: str) -> str:
+    """Returns the system tar.exe, checking that it can create 7z when archive_format is 7z."""
+    # If this PC cannot create 7z, stop before downloading WinPython (no fallback to zip; see docs/spec.md)
+    tar = ziputil.get_system_tar_path()
+    if archive_format == "7z":
+        ziputil.assert_seven_zip_writable(tar, WORK_DIR)
+        log.write_log(
+            f"tar: {' '.join(log.run(tar, ['--version'], capture=True).split())}"
+        )
+    return tar
+
+
+def dependency_selection_args(cfg: settings.Settings) -> list[str]:
+    """Returns the uv arguments that select the dependency groups and extras."""
+    select_args = ["--no-default-groups"]
+    for g in cfg["groups"]:
+        select_args += ["--group", g]
+    for e in cfg["extras"]:
+        select_args += ["--extra", e]
+    return select_args
+
+
+def export_dependencies(root: str, select_args: list[str]) -> str:
+    """Exports the locked dependencies to requirements.txt in the work folder, logs them, and returns its path."""
+    # Done in uv mode too: to catch lock problems before downloading WinPython, and to log the dependencies to install.
+    log.write_step("Exporting dependencies (uv export)")
+    requirements = os.path.join(WORK_DIR, "requirements.txt")
+    log.run(
+        "uv",
+        [
+            "export",
+            "--project",
+            root,
+            "--frozen",
+            "--no-emit-project",
+            *select_args,
+            "--format",
+            "requirements-txt",
+            "--output-file",
+            requirements,
+            "--quiet",
+        ],
+    )
+    with open(requirements, encoding="utf-8") as f:
+        for line in f.read().splitlines():
+            # Skip the hash lines because they are long
+            if not line.strip() or line.lstrip().startswith(("#", "--hash")):
+                continue
+            log.write_log("  " + line.rstrip(" \\"))
+    return requirements
+
+
+def assert_pip_installable(root: str, requirements: str) -> None:
+    """Stops when a dependency comes from an index that installer pip cannot install from."""
+    non_pypi = project.get_non_pypi_requirements(
+        os.path.join(root, "uv.lock"), requirements, PYPI_INDEX_URL
+    )
+    if non_pypi:
+        raise BuildError(
+            "Some dependencies come from an index other than PyPI, which installer pip cannot install. "
+            "Set installer to uv:\n" + "\n".join(f"  {r}" for r in non_pypi)
+        )
+
+
+def prepare_winpython(python_minor: str, stage: Stage) -> None:
+    """Downloads (or reuses) WinPython and expands it into the stage folder."""
+    log.write_step(f"Preparing WinPython (Python {python_minor})")
+    archive = winpython.get_winpython_archive(WINPYTHON_TABLE[python_minor], BUILD_DIR)
+    winpython.expand_winpython(archive, stage.winpython, WORK_DIR)
+    if not os.path.isfile(stage.python):
+        raise BuildError(f"python\\python.exe not found in WinPython: {stage.python}")
+
+
+def collect_project_files(root: str, stage: Stage, cfg: settings.Settings) -> list[str]:
+    """Copies the target project files into the stage folder and returns their relative paths."""
+    log.write_step("Collecting the target project files")
+    files = project.get_project_files(
+        root, cfg["exclude"], cfg["include_export_ignored"]
+    )
+    for rel in files:
+        dst = os.path.join(stage.root, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(root, rel), dst)
+        log.write_log(f"  {rel}")
+    log.write_log(f"{len(files)} files")
+    return files
+
+
+def install_with_uv(root: str, select_args: list[str], stage: Stage) -> None:
+    """Installs the dependencies into WinPython with uv sync."""
+    # uv sync into WinPython's python folder as the project environment.
+    # --inexact: keep packages not in the lock (pip, wppm, etc. bundled with WinPython).
+    # --link-mode copy: no hard links to the uv cache.
+    # --no-editable: path dependencies must not refer to paths on the build machine.
+    log.write_step("Installing dependencies (uv sync)")
+    log.run(
+        "uv",
+        [
+            "sync",
+            "--project",
+            root,
+            "--frozen",
+            "--inexact",
+            "--no-install-project",
+            *select_args,
+            "--python",
+            stage.python,
+            "--link-mode",
+            "copy",
+            "--no-editable",
+        ],
+        env={"UV_PROJECT_ENVIRONMENT": stage.python_dir},
+    )
+
+
+def install_with_pip(stage: Stage, requirements: str) -> None:
+    """Installs the exported dependencies into WinPython with pip install."""
+    log.write_step("Installing dependencies (pip install)")
+    log.run(
+        stage.python,
+        [
+            "-X",
+            "utf8",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-warn-script-location",
+            "-r",
+            requirements,
+        ],
+    )
+
+
+def write_pth_file(stage: Stage) -> None:
+    """Writes the .pth file that puts the project's src folder on sys.path."""
+    pth_path = os.path.join(stage.site_packages, PTH_FILE_NAME)
+    with open(pth_path, "w", encoding="utf-8", newline="") as f:
+        f.write(PTH_CONTENT + "\r\n")
+    log.write_log(f"Created {PTH_FILE_NAME}: {PTH_CONTENT}")
+
+
+def place_project_metadata(files: list[str], stage: Stage) -> None:
+    """Places the dist-info of the project's wheel in WinPython's site-packages."""
+    # Only the dist-info of the project's wheel is placed, so that importlib.metadata finds the project
+    # while its code is still read from src\ (see docs/spec.md). The wheel is built from a copy of the
+    # collected files, because some build backends write into the folder they build.
+    log.write_step("Placing the project metadata (dist-info)")
+    wheel_source = os.path.join(WORK_DIR, "wheel-source")
+    for rel in files:
+        dst = os.path.join(wheel_source, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(stage.root, rel), dst)
+    wheel = distinfo.build_wheel(
+        wheel_source, os.path.join(WORK_DIR, "wheel"), stage.python
+    )
+    distinfo.install_dist_info(wheel, stage.site_packages)
+
+
+def verify(stage: Stage, target: Target) -> None:
+    """Checks the dependencies, the import of the project, and the version in its metadata."""
+    log.write_step("Verifying")
+    python = stage.python
+    log.run(python, ["--version"])
+    log.run(python, ["-X", "utf8", "-m", "pip", "check", "--disable-pip-version-check"])
+    # -I: keep the current folder out of sys.path, to make sure the import works through the .pth file.
+    import_name = target.import_name
+    log.run(
+        python,
+        [
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            f"import {import_name}; print('import OK:', {import_name}.__file__)",
+        ],
+    )
+    metadata_version = log.run(
+        python,
+        [
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            f"import importlib.metadata as m; print(m.version({target.metadata_name!r}))",
+        ],
+        capture=True,
+    ).strip()
+    log.write_log(f"Version in the project metadata: {metadata_version}")
+    if metadata_version != target.version:
+        # The build backend may normalize the version (such as 1.0-RC1 -> 1.0rc1)
+        log.write_log(
+            f"The version in the project metadata differs from the version in the ZIP name: {target.version}",
+            color="yellow",
+        )
+
+
+def prune_winpython(wp_dir: str) -> None:
+    """Removes the WinPython launchers and folders in PRUNE_TARGETS."""
+    log.write_step("Removing unneeded WinPython launchers and folders")
+    for target in PRUNE_TARGETS:
+        path = os.path.join(wp_dir, target)
+        if os.path.isdir(path):
+            remove_tree(path)
+            log.write_log(f"  Removed: {target}")
+        elif os.path.exists(path):
+            os.remove(path)
+            log.write_log(f"  Removed: {target}")
+        else:
+            log.write_log(f"  (not found): {target}")
+
+
+def create_zip(
+    zip_path: str, files: list[str], stage: Stage, archive_format: str, tar: str
+) -> None:
+    """Archives WinPython, then writes the outer ZIP with that archive and the project files."""
+    log.write_step("Creating the ZIP")
+    archive_name = f"winpython.{archive_format}"
+    winpython_archive = os.path.join(WORK_DIR, archive_name)
+    log.write_log(f"Creating {archive_name}...")
+    if archive_format == "7z":
+        ziputil.new_seven_zip_from_directory(winpython_archive, stage.winpython, tar)
+    else:
+        ziputil.new_zip_from_directory(winpython_archive, stage.winpython)
+    log.write_log(
+        f"{archive_name}: {os.path.getsize(winpython_archive) / 2**20:,.1f} MB"
+    )
+    log.write_log("Creating the outer ZIP...")
+    # winpython.zip / winpython.7z is already compressed, so the outer ZIP stores it without compression
+    outer_entries = [ziputil.ZipEntry(archive_name, winpython_archive, store=True)]
+    outer_entries += [
+        ziputil.ZipEntry(rel, os.path.join(stage.root, rel)) for rel in files
+    ]
+    ziputil.new_zip_file(zip_path, outer_entries)
+
+
+def clean_up() -> None:
+    """Removes the work folder after a successful build."""
+    log.write_step("Cleaning up")
+    remove_tree(WORK_DIR)
+    log.write_log(f"Removed the work folder: {WORK_DIR}")
+
+
+def scan_output(zip_path: str, scanner: str) -> str:
+    """Scans the ZIP with Microsoft Defender and returns the path of the scan record."""
+    log.write_step("Scanning with Microsoft Defender")
+    scan_record = scan.scan_zip(zip_path, scanner)
+    log.write_log(f"Scan record: {scan_record}")
+    return scan_record
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
 class Build:
+    """One run of the build, from the settings to the finished ZIP."""
+
     def __init__(self, args: argparse.Namespace, given: dict[str, object]):
         self.args = args
         self.given = given
@@ -205,13 +580,56 @@ class Build:
         # Set at the end of run; read only after run succeeds.
         self.result_text = ""
 
-    def run(self) -> None:  # noqa: C901, PLR0912, PLR0915
+    def run(self) -> None:
+        """Runs the build stages in order. Sets cancelled when no folder is selected."""
         log.write_log(
             f"odekake-winpython build started: {self.start_time:%Y-%m-%d %H:%M:%S}"
         )
         log.write_log(f"Python {sys.version.split()[0]} ({sys.executable})")
 
-        # --- Settings and target project ---
+        cfg = self._load_settings()
+        scanner = scan.check_defender() if cfg["virus_scan"] else None
+        root = self._select_project_root(cfg)
+        if root is None:
+            self.cancelled = True
+            return
+        check_target_folder(root)
+        root, provenance = prepare_source(root, cfg)
+        target = self._read_target(root, provenance, cfg)
+        zip_path = resolve_zip_path(target, cfg, self.timestamp)
+        log_build_settings(cfg)
+
+        if cfg["source"] == "worktree":
+            prepare_work_folder()
+        stage = Stage(os.path.join(WORK_DIR, "stage"))
+        os.makedirs(stage.root)
+        tar = prepare_tar(cfg["winpython_archive_format"])
+
+        select_args = dependency_selection_args(cfg)
+        requirements = export_dependencies(target.root, select_args)
+        if cfg["installer"] == "pip":
+            assert_pip_installable(target.root, requirements)
+        prepare_winpython(target.python_minor, stage)
+        files = collect_project_files(target.root, stage, cfg)
+        if cfg["installer"] == "uv":
+            install_with_uv(target.root, select_args, stage)
+        else:
+            install_with_pip(stage, requirements)
+        write_pth_file(stage)
+        place_project_metadata(files, stage)
+        verify(stage, target)
+        if cfg["prune_winpython"]:
+            prune_winpython(stage.winpython)
+
+        create_zip(zip_path, files, stage, cfg["winpython_archive_format"], tar)
+        sha256 = winpython.get_sha256(zip_path)
+        size = os.path.getsize(zip_path)
+        clean_up()
+        scan_record = scan_output(zip_path, scanner) if scanner is not None else None
+        self._finish(zip_path, sha256, size, provenance, scan_record)
+
+    def _load_settings(self) -> settings.Settings:
+        """Reads the effective settings and applies no_popup from them."""
         cfg = settings.get_effective_settings(
             self.given,
             self.args.config_path,
@@ -221,61 +639,24 @@ class Build:
             SETTING_DEFAULTS,
         )
         self.no_popup = cfg["no_popup"]
-        scanner = scan.check_defender() if cfg["virus_scan"] else None
+        return cfg
 
+    def _select_project_root(self, cfg: settings.Settings) -> str | None:
+        """Returns the target folder from --project-root or a dialog; None when the dialog is cancelled."""
         if self.args.project_root is not None:
-            root = settings.resolve_full_path(self.args.project_root)
-        else:
-            selected = gui.select_project_folder(
-                gui.resolve_initial_dir(cfg["initial_dir"])
-            )
-            if not selected:
-                print("No folder was selected. Exiting without doing anything.")
-                self.cancelled = True
-                return
-            root = selected
-        log.write_log(f"Target project: {root}")
-        if not os.path.isdir(root):
-            raise BuildError(f"Target project folder not found: {root}")
-        for tool in ("git", "uv"):
-            if not shutil.which(tool):
-                raise BuildError(f"{tool} not found. Install it and add it to PATH.")
-        try:
-            inside_git = (
-                log.run(
-                    "git",
-                    ["-C", root, "rev-parse", "--is-inside-work-tree"],
-                    capture=True,
-                ).strip()
-                == "true"
-            )
-        except BuildError:
-            inside_git = False
-        if not inside_git:
-            raise BuildError(
-                "The target project is not a git repository "
-                f"(required because .gitignore decides which files go into the ZIP): {root}"
-            )
+            return settings.resolve_full_path(self.args.project_root)
+        selected = gui.select_project_folder(
+            gui.resolve_initial_dir(cfg["initial_dir"])
+        )
+        if not selected:
+            print("No folder was selected. Exiting without doing anything.")
+            return None
+        return selected
 
-        # --- Work folder and source ---
-        if cfg["source"] == "remote":
-            source.assert_remote_project_root(root)
-            prepare_work_folder()
-            clone_dir = os.path.join(WORK_DIR, "source")
-            sha = source.clone_remote_source(root, clone_dir, cfg["remote_ref"])
-            root = clone_dir
-            provenance = f"Source: remote / Ref: {cfg['remote_ref']} / Commit: {sha}"
-            log.write_log(provenance)
-        else:
-            sha, clean = source.worktree_provenance(root)
-            provenance = source.worktree_summary(sha, clean)
-        for required in ("pyproject.toml", "uv.lock"):
-            if not os.path.isfile(os.path.join(root, required)):
-                raise BuildError(f"{required} not found in the target project: {root}")
-        if cfg["source"] == "remote":
-            source.assert_internal_path_dependencies(root)
-
-        # --- Name and version ---
+    def _read_target(
+        self, root: str, provenance: str, cfg: settings.Settings
+    ) -> Target:
+        """Reads the name and version, opens the log file, and decides the Python version."""
         py = project.read_pyproject(os.path.join(root, "pyproject.toml"))
         if not py["name"]:
             raise BuildError("pyproject.toml has no name in [project].")
@@ -286,7 +667,6 @@ class Build:
         log.write_log(
             f"name: {name} / version: {version} / import check: {import_name}"
         )
-
         minor = project.get_python_minor(
             root, self.args.python_version, cfg["python_version"]
         )
@@ -294,252 +674,17 @@ class Build:
             raise BuildError(
                 f"No WinPython is registered for Python {minor}. Supported: {', '.join(sorted(WINPYTHON_TABLE))}"
             )
-        winpython_entry = WINPYTHON_TABLE[minor]
+        return Target(root, provenance, py["name"], name, version, import_name, minor)
 
-        out_dir = (
-            settings.resolve_full_path(cfg["output_dir"])
-            if cfg["output_dir"]
-            else gui.get_downloads_folder()
-        )
-        if not os.path.isdir(out_dir):
-            raise BuildError(f"Output folder not found: {out_dir}")
-        zip_path = os.path.join(out_dir, f"{name}-{version}_{self.timestamp}.zip")
-        log.write_log(f"Output: {zip_path}")
-        log.write_log(
-            # The settings are dict[str, object]; these values are lists of str.
-            f"groups: [{', '.join(cfg['groups'])}] / extras: [{', '.join(cfg['extras'])}] / "
-            f"exclude: [{', '.join(cfg['exclude'])}] / "
-            f"include_export_ignored: {cfg['include_export_ignored']} / prune_winpython: {cfg['prune_winpython']} / "
-            f"installer: {cfg['installer']} / winpython_archive_format: {cfg['winpython_archive_format']}"
-        )
-        log.write_log(
-            f"uv: {' '.join(log.run('uv', ['--version'], capture=True).split())}"
-        )
-
-        # --- Work folder ---
-        if cfg["source"] == "worktree":
-            prepare_work_folder()
-        stage_dir = os.path.join(WORK_DIR, "stage")
-        os.makedirs(stage_dir)
-
-        # If this PC cannot create 7z, stop before downloading WinPython (no fallback to zip; see docs/spec.md)
-        tar = ziputil.get_system_tar_path()
-        if cfg["winpython_archive_format"] == "7z":
-            ziputil.assert_seven_zip_writable(tar, WORK_DIR)
-            log.write_log(
-                f"tar: {' '.join(log.run(tar, ['--version'], capture=True).split())}"
-            )
-
-        # --- Export dependencies ---
-        # Done in uv mode too: to catch lock problems before downloading WinPython, and to log the dependencies to install.
-        log.write_step("Exporting dependencies (uv export)")
-        requirements = os.path.join(WORK_DIR, "requirements.txt")
-        select_args = ["--no-default-groups"]
-        # The settings are dict[str, object]; these values are lists of str.
-        for g in cfg["groups"]:
-            select_args += ["--group", g]
-        for e in cfg["extras"]:
-            select_args += ["--extra", e]
-        log.run(
-            "uv",
-            [
-                "export",
-                "--project",
-                root,
-                "--frozen",
-                "--no-emit-project",
-                *select_args,
-                "--format",
-                "requirements-txt",
-                "--output-file",
-                requirements,
-                "--quiet",
-            ],
-        )
-        with open(requirements, encoding="utf-8") as f:
-            for line in f.read().splitlines():
-                # Skip the hash lines because they are long
-                if not line.strip() or line.lstrip().startswith(("#", "--hash")):
-                    continue
-                log.write_log("  " + line.rstrip(" \\"))
-
-        if cfg["installer"] == "pip":
-            non_pypi = project.get_non_pypi_requirements(
-                os.path.join(root, "uv.lock"), requirements, PYPI_INDEX_URL
-            )
-            if non_pypi:
-                raise BuildError(
-                    "Some dependencies come from an index other than PyPI, which installer pip cannot install. "
-                    "Set installer to uv:\n" + "\n".join(f"  {r}" for r in non_pypi)
-                )
-
-        # --- WinPython ---
-        log.write_step(f"Preparing WinPython (Python {minor})")
-        archive = winpython.get_winpython_archive(winpython_entry, BUILD_DIR)
-        wp_dir = os.path.join(stage_dir, "winpython")
-        winpython.expand_winpython(archive, wp_dir, WORK_DIR)
-        python = os.path.join(wp_dir, "python", "python.exe")
-        if not os.path.isfile(python):
-            raise BuildError(f"python\\python.exe not found in WinPython: {python}")
-
-        # --- Target project files ---
-        log.write_step("Collecting the target project files")
-        files = project.get_project_files(
-            root, cfg["exclude"], cfg["include_export_ignored"]
-        )
-        for rel in files:
-            dst = os.path.join(stage_dir, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(os.path.join(root, rel), dst)
-            log.write_log(f"  {rel}")
-        log.write_log(f"{len(files)} files")
-
-        # --- Install dependencies ---
-        if cfg["installer"] == "uv":
-            # uv sync into WinPython's python folder as the project environment.
-            # --inexact: keep packages not in the lock (pip, wppm, etc. bundled with WinPython).
-            # --link-mode copy: no hard links to the uv cache.
-            # --no-editable: path dependencies must not refer to paths on the build machine.
-            log.write_step("Installing dependencies (uv sync)")
-            log.run(
-                "uv",
-                [
-                    "sync",
-                    "--project",
-                    root,
-                    "--frozen",
-                    "--inexact",
-                    "--no-install-project",
-                    *select_args,
-                    "--python",
-                    python,
-                    "--link-mode",
-                    "copy",
-                    "--no-editable",
-                ],
-                env={"UV_PROJECT_ENVIRONMENT": os.path.join(wp_dir, "python")},
-            )
-        else:
-            log.write_step("Installing dependencies (pip install)")
-            log.run(
-                python,
-                [
-                    "-X",
-                    "utf8",
-                    "-m",
-                    "pip",
-                    "install",
-                    "--disable-pip-version-check",
-                    "--no-warn-script-location",
-                    "-r",
-                    requirements,
-                ],
-            )
-
-        site_packages = os.path.join(wp_dir, "python", "Lib", "site-packages")
-        pth_path = os.path.join(site_packages, PTH_FILE_NAME)
-        with open(pth_path, "w", encoding="utf-8", newline="") as f:
-            f.write(PTH_CONTENT + "\r\n")
-        log.write_log(f"Created {PTH_FILE_NAME}: {PTH_CONTENT}")
-
-        # --- Project metadata ---
-        # Only the dist-info of the project's wheel is placed, so that importlib.metadata finds the project
-        # while its code is still read from src\ (see docs/spec.md). The wheel is built from a copy of the
-        # collected files, because some build backends write into the folder they build.
-        log.write_step("Placing the project metadata (dist-info)")
-        wheel_source = os.path.join(WORK_DIR, "wheel-source")
-        for rel in files:
-            dst = os.path.join(wheel_source, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(os.path.join(stage_dir, rel), dst)
-        wheel = distinfo.build_wheel(
-            wheel_source, os.path.join(WORK_DIR, "wheel"), python
-        )
-        distinfo.install_dist_info(wheel, site_packages)
-
-        # --- Verification ---
-        log.write_step("Verifying")
-        log.run(python, ["--version"])
-        log.run(
-            python, ["-X", "utf8", "-m", "pip", "check", "--disable-pip-version-check"]
-        )
-        # -I: keep the current folder out of sys.path, to make sure the import works through the .pth file.
-        log.run(
-            python,
-            [
-                "-I",
-                "-X",
-                "utf8",
-                "-c",
-                f"import {import_name}; print('import OK:', {import_name}.__file__)",
-            ],
-        )
-        metadata_version = log.run(
-            python,
-            [
-                "-I",
-                "-X",
-                "utf8",
-                "-c",
-                f"import importlib.metadata as m; print(m.version({py['name']!r}))",
-            ],
-            capture=True,
-        ).strip()
-        log.write_log(f"Version in the project metadata: {metadata_version}")
-        if metadata_version != version:
-            # The build backend may normalize the version (such as 1.0-RC1 -> 1.0rc1)
-            log.write_log(
-                f"The version in the project metadata differs from the version in the ZIP name: {version}",
-                color="yellow",
-            )
-
-        # --- Prune ---
-        if cfg["prune_winpython"]:
-            log.write_step("Removing unneeded WinPython launchers and folders")
-            for target in PRUNE_TARGETS:
-                path = os.path.join(wp_dir, target)
-                if os.path.isdir(path):
-                    remove_tree(path)
-                    log.write_log(f"  Removed: {target}")
-                elif os.path.exists(path):
-                    os.remove(path)
-                    log.write_log(f"  Removed: {target}")
-                else:
-                    log.write_log(f"  (not found): {target}")
-
-        # --- ZIP ---
-        log.write_step("Creating the ZIP")
-        archive_name = f"winpython.{cfg['winpython_archive_format']}"
-        winpython_archive = os.path.join(WORK_DIR, archive_name)
-        log.write_log(f"Creating {archive_name}...")
-        if cfg["winpython_archive_format"] == "7z":
-            ziputil.new_seven_zip_from_directory(winpython_archive, wp_dir, tar)
-        else:
-            ziputil.new_zip_from_directory(winpython_archive, wp_dir)
-        log.write_log(
-            f"{archive_name}: {os.path.getsize(winpython_archive) / 2**20:,.1f} MB"
-        )
-        log.write_log("Creating the outer ZIP...")
-        # winpython.zip / winpython.7z is already compressed, so the outer ZIP stores it without compression
-        outer_entries = [ziputil.ZipEntry(archive_name, winpython_archive, store=True)]
-        outer_entries += [
-            ziputil.ZipEntry(rel, os.path.join(stage_dir, rel)) for rel in files
-        ]
-        ziputil.new_zip_file(zip_path, outer_entries)
-
-        sha256 = winpython.get_sha256(zip_path)
-        size = os.path.getsize(zip_path)
-
-        log.write_step("Cleaning up")
-        remove_tree(WORK_DIR)
-        log.write_log(f"Removed the work folder: {WORK_DIR}")
-
-        scan_record = None
-        if scanner is not None:
-            log.write_step("Scanning with Microsoft Defender")
-            scan_record = scan.scan_zip(zip_path, scanner)
-            log.write_log(f"Scan record: {scan_record}")
-
+    def _finish(
+        self,
+        zip_path: str,
+        sha256: str,
+        size: int,
+        provenance: str,
+        scan_record: str | None,
+    ) -> None:
+        """Logs the result and sets result_text for the popup."""
         elapsed = int(
             (datetime.datetime.now().astimezone() - self.start_time).total_seconds()
         )
@@ -556,44 +701,65 @@ class Build:
             self.result_text += f"\n\nScan record:\n{scan_record}"
 
 
-def main(argv: list[str]) -> int:  # noqa: C901, PLR0912
-    # The console may not be able to show every character (such as when redirected); never fail on output
+def configure_console() -> None:
+    """Makes console output never fail on characters the console cannot show (such as when redirected)."""
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
+
+
+def set_environment(values: Mapping[str, str | None]) -> None:
+    """Sets environment variables; None removes the variable."""
+    for key, value in values.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def show_result_popup(build: Build) -> None:
+    """Shows the result of a finished build, unless it was cancelled or popups are off."""
+    if not build.cancelled and not build.no_popup:
+        gui.show_popup(build.result_text, False)
+
+
+def report_failure(build: Build, error: BaseException) -> None:
+    """Logs a failed build and shows the error in a popup unless popups are off."""
+    message = str(error) or type(error).__name__
+    if not log.log_path():
+        log.open_log_file(None, LOG_DIR, build.timestamp)
+    log.write_log()
+    log.write_log(f"Failed: {message}", color="red")
+    log.write_log(traceback.format_exc().rstrip(), color="gray")
+    if os.path.exists(WORK_DIR):
+        log.write_log(f"The work folder is kept for investigation: {WORK_DIR}")
+    log.write_log(f"Log: {log.log_path()}")
+    if not build.no_popup:
+        gui.show_popup(f"{message}\n\nLog:\n{log.log_path()}", True)
+
+
+def run_build(build: Build) -> int:
+    """Runs the build and shows the result. Returns the exit code."""
+    try:
+        build.run()
+        show_result_popup(build)
+    # Any error stops the build and is reported to the user
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
+        report_failure(build, e)
+        return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    """Runs a build with the given arguments and returns the exit code."""
+    configure_console()
     log.start()
     args, given = parse_arguments(argv)
     build = Build(args, given)
 
     saved_env = {key: os.environ.get(key) for key in ENV_OVERRIDES}
-    for key, value in ENV_OVERRIDES.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
-    exit_code = 0
+    set_environment(ENV_OVERRIDES)
     try:
-        build.run()
-        if not build.cancelled and not build.no_popup:
-            gui.show_popup(build.result_text, False)
-    # Any error stops the build and is reported to the user
-    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001
-        exit_code = 1
-        message = str(e) or type(e).__name__
-        if not log.log_path():
-            log.open_log_file(None, LOG_DIR, build.timestamp)
-        log.write_log()
-        log.write_log(f"Failed: {message}", color="red")
-        log.write_log(traceback.format_exc().rstrip(), color="gray")
-        if os.path.exists(WORK_DIR):
-            log.write_log(f"The work folder is kept for investigation: {WORK_DIR}")
-        log.write_log(f"Log: {log.log_path()}")
-        if not build.no_popup:
-            gui.show_popup(f"{message}\n\nLog:\n{log.log_path()}", True)
+        return run_build(build)
     finally:
-        for key, value in saved_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-    return exit_code
+        set_environment(saved_env)
