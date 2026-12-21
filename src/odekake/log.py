@@ -1,14 +1,15 @@
-"""Logging (loguru) and running external commands."""
+"""Logging (loguru) and running external commands, which a cancel request stops."""
 
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from typing import Literal, overload
 
 from loguru import logger
 
-from odekake import BuildError
+from odekake import BuildCancelled, BuildError
 
 # loguru color tags used by write_log(color=...)
 _COLOR_TAGS = {
@@ -24,6 +25,13 @@ _FILE_FORMAT = "{time:HH:mm:ss} {message}"
 _buffer: list[str] = []
 _buffer_sink_id: int | None = None
 _path: str | None = None
+
+# Longest wait for taskkill, so that a stuck one does not keep the window from closing
+_STOP_TIMEOUT_SECONDS = 10
+_cancel_requested = threading.Event()
+# Held while starting a command, so that a cancel request either prevents the start or sees the process
+_processes_lock = threading.Lock()
+_processes: set[subprocess.Popen[str]] = set()
 
 
 def _console_format(record) -> str:
@@ -98,6 +106,92 @@ def open_log_file(name: str | None, log_dir: str, timestamp: str) -> None:
     logger.add(_path, format=_FILE_FORMAT, level="INFO", encoding="utf-8")
 
 
+def request_cancel() -> None:
+    """Cancels the running build: stops the running commands with their descendants (see run).
+
+    The request stays until reset_cancel. It can be called from any thread.
+    """
+    _cancel_requested.set()
+    with _processes_lock:
+        running = list(_processes)
+    for process in running:
+        _stop_process_tree(process)
+
+
+def reset_cancel() -> None:
+    """Withdraws the cancel request, so that commands can run again."""
+    _cancel_requested.clear()
+
+
+def check_cancelled() -> None:
+    """Raises BuildCancelled when cancel has been requested."""
+    if _cancel_requested.is_set():
+        raise BuildCancelled
+
+
+def _stop_process_tree(process: subprocess.Popen[str]) -> None:
+    if sys.platform != "win32":
+        process.kill()
+        return
+    # Popen.kill would leave the processes the command started, such as those of uv
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=_STOP_TIMEOUT_SECONDS,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        process.kill()
+
+
+def _start_process(
+    command: list[str], capture: bool, has_input: bool, env: dict[str, str] | None
+) -> subprocess.Popen[str]:
+    """Starts a command that request_cancel can stop. Raises BuildCancelled when already requested."""
+    no_input = None if capture else subprocess.DEVNULL
+    with _processes_lock:
+        check_cancelled()
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE if has_input else no_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture else subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        _processes.add(process)
+    return process
+
+
+def _capture_output(process: subprocess.Popen[str], input_text: str | None) -> str:
+    """Waits for the process, logs its stderr, and returns its stdout."""
+    try:
+        stdout, stderr = process.communicate(input_text)
+    except BaseException:
+        # Such as Ctrl+C: do not leave the command running (same as subprocess.run)
+        process.kill()
+        raise
+    for line in stderr.splitlines():
+        write_log(line)
+    return stdout
+
+
+def _log_output(process: subprocess.Popen[str], input_text: str | None) -> None:
+    """Logs the output of the process line by line until it ends."""
+    # _start_process makes stdout a PIPE, and stdin too when there is an input, so they are not None.
+    if input_text is not None:
+        assert process.stdin is not None
+        process.stdin.write(input_text)
+        process.stdin.close()
+    assert process.stdout is not None
+    for line in process.stdout:
+        write_log(line.rstrip("\r\n"))
+
+
 @overload
 def run(
     file_path: str,
@@ -128,51 +222,36 @@ def run(
     """Runs an external command (without a shell) and writes stdout and stderr to the log.
 
     Raises BuildError if the exit code is not 0.
+    Raises BuildCancelled if cancel is requested before or while it runs, whatever the exit code.
     With capture, returns stdout instead of logging it (stderr is still logged).
     input_text is passed to standard input.
     env is added to the current environment for this call only.
     """
+    check_cancelled()
     write_log(f"> {file_path} {' '.join(args)}", color="gray")
-    command = [file_path, *args]
     child_env = {**os.environ, **env} if env else None
+    stdout = None
     # The output of uv, pip (PYTHONIOENCODING=utf-8), and git (core.quotepath=off) is UTF-8
     try:
-        if capture:
-            result = subprocess.run(
-                command,
-                input=input_text,
-                capture_output=True,
-                check=False,
-                encoding="utf-8",
-                errors="replace",
-                env=child_env,
-            )
-            for line in result.stderr.splitlines():
-                write_log(line)
-            code = result.returncode
-        else:
-            with subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-                env=child_env,
-            ) as process:
-                # stdin and stdout are PIPE above, so they are not None.
-                if input_text is not None:
-                    assert process.stdin is not None
-                    process.stdin.write(input_text)
-                    process.stdin.close()
-                assert process.stdout is not None
-                for line in process.stdout:
-                    write_log(line.rstrip("\r\n"))
+        with _start_process(
+            [file_path, *args], capture, input_text is not None, child_env
+        ) as process:
+            try:
+                if capture:
+                    stdout = _capture_output(process, input_text)
+                else:
+                    _log_output(process, input_text)
                 code = process.wait()
+            finally:
+                with _processes_lock:
+                    _processes.discard(process)
     except OSError as e:
+        # Stopping a command that is still reading its input breaks the pipe
+        check_cancelled()
         raise BuildError(f"Cannot run the external command: {file_path}\n{e}") from e
+    check_cancelled()
     if code != 0:
         raise BuildError(
             f"External command failed (exit code {code}): {file_path} {' '.join(args)}"
         )
-    return result.stdout if capture else None
+    return stdout

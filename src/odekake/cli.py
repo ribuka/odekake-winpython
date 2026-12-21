@@ -14,11 +14,12 @@ import os
 import shutil
 import sys
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import NoReturn, ParamSpec, TypeVar
 
 from odekake import (
+    BuildCancelled,
     BuildError,
     distinfo,
     gui,
@@ -31,6 +32,9 @@ from odekake import (
     winpython,
 )
 from odekake import zip as ziputil
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -285,6 +289,8 @@ def check_target_folder(root: str) -> None:
             ).strip()
             == "true"
         )
+    except BuildCancelled:
+        raise
     except BuildError:
         inside_git = False
     if not inside_git:
@@ -613,6 +619,12 @@ def load_settings(
     )
 
 
+def run_stage(stage_function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Runs one stage of the build and returns its result. Raises BuildCancelled instead when cancel is requested."""
+    log.check_cancelled()
+    return stage_function(*args, **kwargs)
+
+
 class Build:
     """One run of the build, from the settings to the finished ZIP."""
 
@@ -639,61 +651,70 @@ class Build:
         self.start_time = datetime.datetime.now().astimezone()
         self.timestamp = self.start_time.strftime("%Y%m%dT%H%M%S")
         self.no_popup = bool(given.get("no_popup"))
+        # No folder was selected in the folder dialog.
         self.cancelled = False
+        # Set by report_failure when the user cancelled the running build (log.request_cancel).
+        self.cancelled_by_user = False
         # Set at the end of run; read only after run succeeds.
         self.result_text = ""
         self.zip_path = ""
         self.sha256 = ""
-        # Set by report_failure when the build fails.
+        # Set by report_failure when the build fails or is cancelled by the user.
         self.error_message = ""
 
     def run(self) -> None:
-        """Runs the build stages in order. Sets cancelled when no folder is selected."""
+        """Runs the build stages in order. Sets cancelled when no folder is selected.
+
+        Raises BuildCancelled at the next stage when the user cancels (see log.request_cancel).
+        """
         log.write_log(
             f"odekake-winpython build started: {self.start_time:%Y-%m-%d %H:%M:%S}"
         )
         log.write_log(f"Python {sys.version.split()[0]} ({sys.executable})")
 
-        cfg = self._load_settings()
-        scanner = scan.check_defender() if cfg["virus_scan"] else None
-        root = self._select_project_root(cfg)
+        cfg = run_stage(self._load_settings)
+        scanner = run_stage(scan.check_defender) if cfg["virus_scan"] else None
+        root = run_stage(self._select_project_root, cfg)
         if root is None:
             self.cancelled = True
             return
-        check_target_folder(root)
-        root, provenance = prepare_source(root, cfg)
-        target = self._read_target(root, provenance, cfg)
-        zip_path = resolve_zip_path(target, cfg, self.timestamp)
-        log_build_settings(cfg)
+        run_stage(check_target_folder, root)
+        root, provenance = run_stage(prepare_source, root, cfg)
+        target = run_stage(self._read_target, root, provenance, cfg)
+        zip_path = run_stage(resolve_zip_path, target, cfg, self.timestamp)
+        run_stage(log_build_settings, cfg)
 
         if cfg["source"] == "worktree":
-            prepare_work_folder()
+            run_stage(prepare_work_folder)
         stage = Stage(os.path.join(WORK_DIR, "stage"))
         os.makedirs(stage.root)
-        tar = prepare_tar(cfg["winpython_archive_format"])
+        tar = run_stage(prepare_tar, cfg["winpython_archive_format"])
 
         select_args = dependency_selection_args(cfg)
-        requirements = export_dependencies(target.root, select_args)
+        requirements = run_stage(export_dependencies, target.root, select_args)
         if cfg["installer"] == "pip":
-            assert_pip_installable(target.root, requirements)
-        prepare_winpython(target.python_minor, stage)
-        files = collect_project_files(target.root, stage, cfg)
+            run_stage(assert_pip_installable, target.root, requirements)
+        run_stage(prepare_winpython, target.python_minor, stage)
+        files = run_stage(collect_project_files, target.root, stage, cfg)
         if cfg["installer"] == "uv":
-            install_with_uv(target.root, select_args, stage)
+            run_stage(install_with_uv, target.root, select_args, stage)
         else:
-            install_with_pip(stage, requirements)
-        write_pth_file(stage)
-        place_project_metadata(files, stage)
-        verify(stage, target)
+            run_stage(install_with_pip, stage, requirements)
+        run_stage(write_pth_file, stage)
+        run_stage(place_project_metadata, files, stage)
+        run_stage(verify, stage, target)
         if cfg["prune_winpython"]:
-            prune_winpython(stage.winpython)
+            run_stage(prune_winpython, stage.winpython)
 
-        create_zip(zip_path, files, stage, cfg["winpython_archive_format"], tar)
-        sha256 = winpython.get_sha256(zip_path)
+        archive_format = cfg["winpython_archive_format"]
+        run_stage(create_zip, zip_path, files, stage, archive_format, tar)
+        sha256 = run_stage(winpython.get_sha256, zip_path)
         size = os.path.getsize(zip_path)
-        clean_up()
-        scan_record = scan_output(zip_path, scanner) if scanner is not None else None
-        self._finish(zip_path, sha256, size, provenance, scan_record)
+        run_stage(clean_up)
+        scan_record = (
+            run_stage(scan_output, zip_path, scanner) if scanner is not None else None
+        )
+        run_stage(self._finish, zip_path, sha256, size, provenance, scan_record)
 
     def _load_settings(self) -> settings.Settings:
         """Reads the effective settings (unless given to __init__) and applies no_popup from them."""
@@ -786,14 +807,18 @@ def show_result_popup(build: Build) -> None:
 
 
 def report_failure(build: Build, error: BaseException) -> None:
-    """Logs a failed build and shows the error in a popup unless popups are off."""
+    """Logs a failed or cancelled build and shows the reason in a popup unless popups are off."""
     message = str(error) or type(error).__name__
     build.error_message = message
     if not log.log_path():
         log.open_log_file(None, LOG_DIR, build.timestamp)
     log.write_log()
-    log.write_log(f"Failed: {message}", color="red")
-    log.write_log(traceback.format_exc().rstrip(), color="gray")
+    if isinstance(error, BuildCancelled):
+        build.cancelled_by_user = True
+        log.write_log(message, color="yellow")
+    else:
+        log.write_log(f"Failed: {message}", color="red")
+        log.write_log(traceback.format_exc().rstrip(), color="gray")
     if os.path.exists(WORK_DIR):
         log.write_log(f"The work folder is kept for investigation: {WORK_DIR}")
     log.write_log(f"Log: {log.log_path()}")

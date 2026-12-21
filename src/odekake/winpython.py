@@ -8,7 +8,9 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from odekake import BuildError, log
+from odekake import BuildCancelled, BuildError, log
+
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 def get_sha256(path: str) -> str:
@@ -18,6 +20,14 @@ def get_sha256(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest().upper()
+
+
+def _download(url: str, path: str) -> None:
+    """Saves the URL to path. Raises BuildCancelled between chunks when cancel is requested."""
+    with urllib.request.urlopen(url) as response, open(path, "wb") as f:
+        while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
+            f.write(chunk)
+            log.check_cancelled()
 
 
 def get_winpython_archive(entry: dict, build_dir: str) -> str:
@@ -48,8 +58,11 @@ def get_winpython_archive(entry: dict, build_dir: str) -> str:
     partial = path + ".partial"
     if os.path.exists(partial):
         os.remove(partial)
-    with urllib.request.urlopen(entry["url"]) as response, open(partial, "wb") as f:
-        shutil.copyfileobj(response, f, 1024 * 1024)
+    try:
+        _download(entry["url"], partial)
+    except BuildCancelled:
+        os.remove(partial)
+        raise
     actual = get_sha256(partial)
     if actual != expected:
         os.remove(partial)

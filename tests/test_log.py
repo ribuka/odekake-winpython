@@ -1,12 +1,17 @@
 """Tests for src/odekake/log.py. External commands are run with the Python running the tests."""
 
+import os
 import re
+import subprocess
 import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from loguru import logger
 
-from odekake import BuildError, log
+from odekake import BuildCancelled, BuildError, log
 
 # conftest replaces log.write_log in every test, so keep the real one here
 real_write_log = log.write_log
@@ -95,6 +100,117 @@ class TestRun:
     def test_fails_when_the_command_cannot_be_run(self, tmp_path):
         with pytest.raises(BuildError, match="^Cannot run the external command: "):
             log.run(str(tmp_path / "no-such-command"), [])
+
+
+def is_running(pid: int) -> bool:
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        return f'"{pid}"'.encode() in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class TestCancel:
+    @pytest.fixture
+    def cancel_when_written(self):
+        """Returns a function that requests cancel from another thread once the file has a full line."""
+        threads: list[threading.Thread] = []
+
+        def cancel(path: Path) -> None:
+            deadline = time.monotonic() + 30
+            while not (path.exists() and path.read_text().endswith("\n")):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            log.request_cancel()
+
+        def start(path: Path) -> None:
+            thread = threading.Thread(target=cancel, args=(path,))
+            threads.append(thread)
+            thread.start()
+
+        yield start
+        for thread in threads:
+            thread.join()
+
+    @pytest.mark.parametrize("capture", [True, False])
+    def test_stops_the_running_command(self, capture, cancel_when_written, tmp_path):
+        """The command would run for 60 seconds; the request ends it and run raises BuildCancelled."""
+        pid_file = tmp_path / "pid.txt"
+        code = (
+            "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); "
+            "time.sleep(60)"
+        )
+        cancel_when_written(pid_file)
+        start = time.monotonic()
+        with pytest.raises(BuildCancelled, match=r"^Cancelled by the user\.$"):
+            log.run(sys.executable, ["-c", code, str(pid_file)], capture=capture)
+        assert time.monotonic() - start < 10
+        assert not is_running(int(pid_file.read_text()))
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
+    def test_stops_the_descendants_of_the_command(self, cancel_when_written, tmp_path):
+        """Uses the base Python: the python.exe of a venv may itself end its children with it."""
+        python = os.path.join(sys.base_prefix, "python.exe")
+        pid_file = tmp_path / "pid.txt"
+        code = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "print(p.pid, file=open(sys.argv[1], 'w'), flush=True); p.wait()"
+        )
+        cancel_when_written(pid_file)
+        with pytest.raises(BuildCancelled):
+            log.run(python, ["-c", code, str(pid_file)])
+        # run returns when the command has ended, which can be just before its child has
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 10
+        while is_running(pid):
+            assert time.monotonic() < deadline, "the descendant is still running"
+
+    def test_stops_a_command_that_is_still_reading_its_input(
+        self, cancel_when_written, tmp_path
+    ):
+        """The input is larger than the pipe, so writing it fails when the command is stopped."""
+        started = tmp_path / "started.txt"
+        code = (
+            "import sys, time; print('started', file=open(sys.argv[1], 'w'), flush=True); "
+            "time.sleep(60)"
+        )
+        cancel_when_written(started)
+        with pytest.raises(BuildCancelled):
+            log.run(
+                sys.executable,
+                ["-c", code, str(started)],
+                input_text="x" * 10_000_000,
+            )
+
+    @pytest.mark.parametrize("capture", [True, False])
+    def test_does_not_start_a_command_after_the_request(self, capture, tmp_path, logs):
+        started = tmp_path / "started.txt"
+        log.request_cancel()
+        with pytest.raises(BuildCancelled):
+            log.run(
+                sys.executable,
+                ["-c", "import sys; open(sys.argv[1], 'w')", str(started)],
+                capture=capture,
+            )
+        assert not started.exists()
+        assert logs == []
+
+    def test_runs_commands_again_after_the_reset(self):
+        log.request_cancel()
+        log.reset_cancel()
+        log.check_cancelled()
+        out = log.run(sys.executable, ["-c", "print('out')"], capture=True)
+        assert out.splitlines() == ["out"]
 
 
 def test_start_forgets_the_log_file_and_lines_of_the_previous_run(fresh_log, tmp_path):

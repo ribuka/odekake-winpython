@@ -9,7 +9,7 @@ import zipfile
 import pytest
 from conftest import write_text
 
-from odekake import BuildError
+from odekake import BuildCancelled, BuildError, log
 from odekake.zip import (
     ZipEntry,
     assert_seven_zip_writable,
@@ -192,6 +192,18 @@ class TestAssertSevenZipWritable:
         work.mkdir()
         with pytest.raises(BuildError, match="tar.exe on this PC cannot create 7z. "):
             assert_seven_zip_writable(fake_tar, str(work))
+        assert os.listdir(work) == []
+
+    def test_cancelling_the_check_is_not_reported_as_a_tar_that_cannot_create_7z(
+        self, tmp_path
+    ):
+        tar = tmp_path / "tar.exe"
+        tar.touch()
+        work = tmp_path / "work-cancel"
+        work.mkdir()
+        log.request_cancel()
+        with pytest.raises(BuildCancelled):
+            assert_seven_zip_writable(str(tar), str(work))
         assert os.listdir(work) == []
 
     @needs_7z

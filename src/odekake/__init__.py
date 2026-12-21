@@ -10,6 +10,13 @@ class BuildError(Exception):
     """An error that stops the build. The message is shown to the user as it is."""
 
 
+class BuildCancelled(BuildError):
+    """The user cancelled the build. Handlers that reword a BuildError must let it through."""
+
+    def __init__(self):
+        super().__init__("Cancelled by the user.")
+
+
 def remove_tree(path: str) -> None:
     """Removes a folder and its contents, including read-only files."""
 

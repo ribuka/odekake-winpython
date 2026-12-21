@@ -9,6 +9,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import filedialog, messagebox, ttk
@@ -17,8 +18,8 @@ from odekake import BuildError, cli, form, gui, log, settings
 
 TITLE = "odekake-winpython"
 CLOSE_QUESTION = (
-    "A build is running. If you close the window, the build stops partway "
-    "and the work folder is left. Close anyway?"
+    "A build is running. Closing the window cancels the build and leaves the work folder. "
+    "Close anyway?"
 )
 # Colors of the log lines and warnings, by the color names of log.write_log
 COLORS = {
@@ -29,6 +30,8 @@ COLORS = {
     "gray": "#757575",
 }
 POLL_MS = 100
+# Longest wait for a cancelled build before closing: a stage that cannot be stopped must not keep the window open
+CLOSE_WAIT_SECONDS = 10.0
 
 ExecuteFunction = Callable[
     [argparse.Namespace, dict[str, object]], tuple[int, cli.Build]
@@ -44,7 +47,7 @@ def run(args: argparse.Namespace, cfg: settings.Settings) -> None:
 
 
 def exit_process() -> None:
-    """Ends the process at once, leaving the running build behind (when closed during a build)."""
+    """Ends the process at once, even if the build thread is still running (when closed during a build)."""
     os._exit(1)
 
 
@@ -299,15 +302,25 @@ class BuildWindow:
             frame,
             text="Copy",
             command=lambda: self.copy_to_clipboard(self.command_var.get()),
-        ).grid(row=0, column=2)
+        ).grid(row=0, column=2, sticky="e")
         self.command_warning_label = tk.Label(
             frame, anchor="w", justify="left", fg=COLORS["yellow"], wraplength=640
         )
         self.command_warning_label.grid(row=1, column=0, columnspan=2, sticky="new")
+        buttons = tk.Frame(frame)
+        buttons.grid(row=1, column=2, pady=4, sticky="e")
         self.build_button = tk.Button(
-            frame, text="Build", width=12, command=self.start_build
+            buttons, text="Build", width=12, command=self.start_build
         )
-        self.build_button.grid(row=1, column=2, pady=4, sticky="e")
+        self.build_button.pack(side="left")
+        self.cancel_button = tk.Button(
+            buttons,
+            text="Cancel",
+            width=12,
+            state="disabled",
+            command=self.cancel_build,
+        )
+        self.cancel_button.pack(side="left", padx=(4, 0))
 
     def _build_log_section(self) -> None:
         frame = self._section("Log", 6)
@@ -384,7 +397,13 @@ class BuildWindow:
         self.build_button.configure(state="normal" if can_build else "disabled")
 
     def refresh_project(self, force: bool = False) -> None:
-        """Reads the project again when the folder, the source, or the remote branch has changed."""
+        """Reads the project again when the folder, the source, or the remote branch has changed.
+
+        Does nothing during a build, which reads it when it ends: a cancel request would stop these git
+        commands too. An edited folder field still sends <FocusOut> after it is disabled.
+        """
+        if self.building:
+            return
         key = (
             self.project_var.get().strip(),
             self.source_var.get(),
@@ -522,6 +541,8 @@ class BuildWindow:
         self._show_result("", None)
         self.building = True
         self._set_inputs_enabled(False)
+        log.reset_cancel()
+        self.cancel_button.configure(state="normal")
         log.start(
             on_line=lambda message, color: self.messages.put(("line", message, color))
         )
@@ -530,6 +551,11 @@ class BuildWindow:
         )
         self.worker.start()
         self.root.after(POLL_MS, self._poll)
+
+    def cancel_build(self) -> None:
+        """Cancels the running build. It ends as cancelled when the build thread notices (see _finish_build)."""
+        self.cancel_button.configure(text="Cancelling...", state="disabled")
+        log.request_cancel()
 
     def _run_build(self, args: argparse.Namespace, given: dict[str, object]) -> None:
         # execute reports build errors itself; finally keeps the window usable even if it raises
@@ -559,15 +585,22 @@ class BuildWindow:
         self.last_log_path = log.log_path() or ""
         # Stop writing to this build's log file; reading the project logs git commands too
         log.start()
+        # A request that is still set would make those git commands fail
+        log.reset_cancel()
         self.building = False
+        self.cancel_button.configure(text="Cancel", state="disabled")
         self._set_inputs_enabled(True)
         if code == 0 and build is not None and not build.cancelled:
             self.last_zip_path = build.zip_path
             self.last_sha256 = build.sha256
             self._show_result(build.result_text, "success")
+        elif build is not None and build.cancelled_by_user:
+            text = f"Cancelled.\n\nLog:\n{self.last_log_path}"
+            self._show_result(text, "cancelled")
         else:
             text = f"Failed: {error_message}\n\nLog:\n{self.last_log_path}"
             self._show_result(text, "failure")
+        self.refresh_project()
 
     def _append_log(self, message: str, color: str | None) -> None:
         self.log_text.configure(state="normal")
@@ -593,7 +626,7 @@ class BuildWindow:
         if outcome == "success":
             self.open_folder_button.pack(side="left")
             self.copy_sha_button.pack(side="left", padx=4)
-        elif outcome == "failure" and self.last_log_path:
+        elif outcome in ("failure", "cancelled") and self.last_log_path:
             self.open_log_button.pack(side="left")
 
     def _set_inputs_enabled(self, enabled: bool) -> None:
@@ -619,15 +652,19 @@ class BuildWindow:
         subprocess.Popen(f'explorer /select,"{self.last_zip_path}"')
 
     def open_log(self) -> None:
-        """Opens the log file of the failed build."""
+        """Opens the log file of the failed or cancelled build."""
         os.startfile(self.last_log_path)
 
     def close(self) -> None:
-        """Closes the window; during a build, only after the user confirms and by ending the process."""
+        """Closes the window; during a build, only after the user confirms, by cancelling it and ending the process."""
         if not self.building:
             self.root.destroy()
             return
         if messagebox.askokcancel(TITLE, CLOSE_QUESTION, parent=self.root):
+            deadline = time.monotonic() + CLOSE_WAIT_SECONDS
+            self.cancel_build()
+            if self.worker is not None:
+                self.worker.join(max(0.0, deadline - time.monotonic()))
             self.on_close_during_build()
 
     def report_callback_exception(
