@@ -34,6 +34,8 @@ FORM_SETTING_KEYS = (
 
 # Characters that make cmd.exe read an argument differently unless it is quoted
 _CMD_SPECIAL = set("&|<>^()")
+# Characters that quote_argument does not escape, so that the command may give another value
+_CMD_NOT_REPRODUCED = '"%'
 
 
 @dataclass(frozen=True)
@@ -341,6 +343,48 @@ def build_input(
     return args, given
 
 
+def _option_arguments(option: str, option_values: tuple[str, ...]) -> list[str]:
+    """Returns the arguments that give the values to the option, keeping their order.
+
+    A value that starts with - is written as --option=value, because argparse would read it as an option.
+    """
+    argv: list[str] = []
+    can_continue = False
+    for value in option_values:
+        if value.startswith("-"):
+            argv.append(f"{option}={value}")
+            can_continue = False
+        elif can_continue:
+            argv.append(value)
+        else:
+            argv += [option, value]
+            can_continue = True
+    return argv
+
+
+def _arguments_by_option(values: FormValues) -> dict[str, list[str]]:
+    """Returns the arguments of the command, keyed by option in the order of the command line."""
+    arguments: dict[str, list[str]] = {}
+    if values.project_root:
+        option = "--project-root"
+        arguments[option] = _option_arguments(option, (values.project_root,))
+    for key in FORM_SETTING_KEYS:
+        option = cli.OPTION_NAMES[key]
+        kind = cli.SETTING_TYPES[key]
+        value = getattr(values, key)
+        if kind == "bool":
+            arguments[option] = [
+                option if value else "--no-" + option.removeprefix("--")
+            ]
+        elif kind == "array":
+            arguments[option] = _option_arguments(option, value or ("",))
+        else:
+            arguments[option] = _option_arguments(option, (value,))
+    if values.python_version:
+        arguments["--python-version"] = ["--python-version", values.python_version]
+    return arguments
+
+
 def command_arguments(values: FormValues) -> list[str]:
     """Returns the arguments of build-offline.bat for the same build as the form.
 
@@ -348,20 +392,33 @@ def command_arguments(values: FormValues) -> list[str]:
     An empty string is written as "", and an empty list as a single "" (which the settings read as empty).
     --python-version is written only when it is not Auto.
     """
-    argv = ["--project-root", values.project_root] if values.project_root else []
-    for key in FORM_SETTING_KEYS:
-        option = cli.OPTION_NAMES[key]
-        kind = cli.SETTING_TYPES[key]
-        value = getattr(values, key)
-        if kind == "bool":
-            argv.append(option if value else "--no-" + option.removeprefix("--"))
-        elif kind == "array":
-            argv += [option, *value] if value else [option, ""]
-        else:
-            argv += [option, value]
-    if values.python_version:
-        argv += ["--python-version", values.python_version]
-    return argv
+    return [
+        argument
+        for arguments in _arguments_by_option(values).values()
+        for argument in arguments
+    ]
+
+
+def command_warning(values: FormValues) -> str:
+    """Returns a warning that names the options whose values cmd.exe may change, or ""."""
+    options = [
+        option
+        for option, arguments in _arguments_by_option(values).items()
+        if any(c in argument for argument in arguments for c in _CMD_NOT_REPRODUCED)
+    ]
+    if not options:
+        return ""
+    return f'The command may not reproduce values with " or %: {", ".join(options)}'
+
+
+def exclude_warning(patterns: tuple[str, ...]) -> str:
+    """Returns a warning that lists the exclude patterns the settings split at a comma, or ""."""
+    split = [pattern for pattern in patterns if "," in pattern]
+    if not split:
+        return ""
+    return (
+        f"A comma splits a pattern in two (same as --exclude a,b): {', '.join(split)}"
+    )
 
 
 def quote_argument(argument: str) -> str:

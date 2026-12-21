@@ -276,8 +276,12 @@ class BuildWindow:
         self.exclude_text.grid(row=2, column=1, sticky="ew")
         self.exclude_text.bind("<KeyRelease>", lambda _e: self.update_command())
         self._input(self.exclude_text)
+        self.exclude_warning_label = tk.Label(
+            frame, anchor="w", justify="left", fg=COLORS["yellow"], wraplength=640
+        )
+        self.exclude_warning_label.grid(row=3, column=1, sticky="ew")
         checks = tk.Frame(frame)
-        checks.grid(row=3, column=0, columnspan=2, sticky="w")
+        checks.grid(row=4, column=0, columnspan=2, sticky="w")
         self._check(checks, "Include export-ignored files", self.export_ignored_var)
         frame.grid_remove()
 
@@ -294,6 +298,10 @@ class BuildWindow:
             text="Copy",
             command=lambda: self.copy_to_clipboard(self.command_var.get()),
         ).grid(row=0, column=2)
+        self.command_warning_label = tk.Label(
+            frame, anchor="w", justify="left", fg=COLORS["yellow"], wraplength=640
+        )
+        self.command_warning_label.grid(row=1, column=0, columnspan=2, sticky="new")
         self.build_button = tk.Button(
             frame, text="Build", width=12, command=self.start_build
         )
@@ -365,9 +373,11 @@ class BuildWindow:
         )
 
     def update_command(self) -> None:
-        """Shows the command for the current form and enables Build when it can run."""
+        """Shows the command and the warnings for the current form, and enables Build when it can run."""
         values = self.form_values()
         self.command_var.set(form.format_command(form.command_arguments(values)))
+        self.command_warning_label.configure(text=form.command_warning(values))
+        self.exclude_warning_label.configure(text=form.exclude_warning(values.exclude))
         can_build = bool(values.project_root) and not self.building
         self.build_button.configure(state="normal" if can_build else "disabled")
 
