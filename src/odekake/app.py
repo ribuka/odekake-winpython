@@ -274,7 +274,9 @@ class BuildWindow:
         self.exclude_text = tk.Text(frame, height=3, width=40)
         self.exclude_text.insert("1.0", self.initial_exclude)
         self.exclude_text.grid(row=2, column=1, sticky="ew")
-        self.exclude_text.bind("<KeyRelease>", lambda _e: self.update_command())
+        # Tk sends <<Modified>> only when the flag changes, so clear what the insert above set
+        self.exclude_text.edit_modified(False)
+        self.exclude_text.bind("<<Modified>>", lambda _e: self._on_exclude_modified())
         self._input(self.exclude_text)
         self.exclude_warning_label = tk.Label(
             frame, anchor="w", justify="left", fg=COLORS["yellow"], wraplength=640
@@ -453,6 +455,12 @@ class BuildWindow:
         if self.building:
             button.configure(state="disabled")
         self.choice_buttons[kind][name] = button
+
+    def _on_exclude_modified(self) -> None:
+        # Clearing the flag, which lets Tk report the next change, sends <<Modified>> again
+        if self.exclude_text.edit_modified():
+            self.exclude_text.edit_modified(False)
+            self.update_command()
 
     def _on_source_changed(self) -> None:
         self._update_remote_state()
