@@ -201,6 +201,9 @@
   - ウィンドウを常用したい人のために、設定キー `startup_ui`(`"folder_dialog"` / `"window"`)で、`build-offline.bat` の引数なしの起動をウィンドウに切り替えられるようにした。`initial_dir` と同じく引数は設けない。引数なら `--gui` で足りるため。
   - `--project-root` を渡したときは、`startup_ui` にかかわらずウィンドウを出さない。スクリプトや CI からの呼び出しの挙動を、設定ファイルで変えないため。
 - `build-offline-gui.bat` は、コンソールで `uv sync` をしてから、`start` で `uvw run --no-sync pythonw -m odekake --gui` を起動して閉じる(利用者が「ウィンドウだけ」を希望した)。
+  - `uvw` が PATH にないときは、`.venv\Scripts\pythonw.exe` を直接起動する。`uvw` は主な入れ方のどれにも入る(「確かめた事実」の「.bat と Windows」)が、入れ方や版によるばらつきに左右されないようにするため。`uvw` があるときにそちらを使うのは、uv の設定をそのまま反映させるため。
+    - 直接起動しても、`cli.ENV_OVERRIDES` が `VIRTUAL_ENV` などを外すので、ビルドの環境は `uvw run` と同じになる。
+    - `UV_PROJECT_ENVIRONMENT` があるときは、直接起動せずに理由を出して止まる。venv の場所を cmd で求めると、相対パスの基準などで誤りやすいため。`uvw` がない場合との組み合わせはまれなので、認めた。
   - uv の段階の失敗は、コンソールに出して `pause` する。Python が動き出してからの失敗(設定ファイルの誤り、引数の誤り、tkinter がない)は、メッセージボックスに出し、`logs\` にも書く。ウィンドウのプロセスのコンソールは見えないため。
   - .bat なので、起動時にコンソールが一瞬出る。これは認めた。完全に出さないには .lnk か VBScript が要るが、.lnk は個人のパスを含み、VBScript は Windows で廃止が進んでいるので採らない。
   - `.bat` は、`.gitattributes` の `*.bat text eol=crlf` で、git の設定によらず CRLF で取り出す。LF の .bat では、`goto` とラベルが正しく動かないことがあるため。(推測)
@@ -316,7 +319,16 @@
 - `uv run --project <このリポジトリ>` は、カレントフォルダに別の版の `.python-version` があっても、プロジェクト側の `.python-version` の版で動いた(uv 0.11.16、2026-12-20 確認。カレントフォルダに 3.11、プロジェクトに 3.12 を書いて 3.12 で動いた)。
 - .bat に `--project "%~dp0"` と書くと、末尾の `\"` がエスケープとして読まれ、`--project` の値がコマンド行の残り全部になって失敗した。`"%~dp0."` にすると動く。
 - `SHGetKnownFolderPath` で取ったダウンロードフォルダは、シェルの `shell:Downloads` と同じパスだった。
-- 2026-12-20、uv 0.11.16(pip で入れたもの)で確認: `uvw.exe` は `uv.exe` の隣にあった。ほかの入れ方(スタンドアロンのインストーラーなど)で入るかは未確認。そのため、`build-offline-gui.bat` で有無を確かめる。
+- 2026-12-20、uv 0.11.16(pip で入れたもの)で確認: `uvw.exe` は `uv.exe` の隣にあった。
+- 2026-12-22、uv 0.14.0 で確認: ほかの主な入れ方でも `uvw.exe` は入る。配布物とマニフェストを読んだもので、実際に入れての確認はしていない。
+
+  | 入れ方 | `uvw.exe` | 根拠 |
+  |---|---|---|
+  | スタンドアロンのインストーラー | ある | リリース [0.14.0](https://github.com/astral-sh/uv/releases/tag/0.14.0) の `uv-x86_64-pc-windows-msvc.zip` の中身は `uv.exe`、`uvw.exe`、`uvx.exe`。`https://astral.sh/uv/install.ps1` の `bins` にも3つともある |
+  | winget(`astral-sh.uv`) | ある | [0.14.0 のマニフェスト](https://github.com/microsoft/winget-pkgs/blob/81236e0747d0ff5aebef97563a4380948635b409/manifests/a/astral-sh/uv/0.14.0/astral-sh.uv.installer.yaml) の `NestedInstallerFiles` に `uvw.exe`(コマンド名 `uvw`)がある |
+  | scoop(`main/uv`) | ある | [0.14.0 の `bucket/uv.json`](https://github.com/ScoopInstaller/Main/blob/94697b1af28dc07f2620b793e885e65b2c420911/bucket/uv.json) の `bin` に `uvw.exe` がある |
+
+- 2026-12-22、uv 0.11.16 で確認: PATH を `uv.exe` だけのフォルダと `System32` にすると、`build-offline-gui.bat` は `.venv\Scripts\pythonw.exe` を直接起動し、その下に元の Python の `python.exe` がつながった。`uvw.exe` は起動しなかった。プロセスで確かめたもので、画面での目視は **(未確認)**。
 - 2026-12-20 確認: `build-offline-gui.bat` から起動すると、プロセスは uvw.exe → uv.exe(conhost を伴うが、ウィンドウは出ない) → `.venv\Scripts\pythonw.exe` → 元の Python の `python.exe` の順につながった。タイトルを持つウィンドウは `odekake-winpython` だけだった。プロセスのウィンドウタイトルで確かめたもので、画面での目視は **(未確認)**。
 - `build-offline.bat` をダブルクリックすると、フォルダ選択ダイアログ(tkinter)がコンソールの前面に出て、`initialDir`(当時のキー名)のフォルダで開いた。完了時のポップアップは最前面に出た(ユーザーが確認)。
 - PowerShell 版と Python 版で同じ試験用プロジェクトを4通りの設定でビルドし、外側 ZIP と winpython の中身(名前とサイズ)が一致した。違ったのは、外側 ZIP の中の winpython.zip の格納方法だけだった(PowerShell 版は deflate の無圧縮ブロック、Python 版は stored)。

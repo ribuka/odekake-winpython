@@ -8,7 +8,7 @@ A general-purpose Python script (Windows only) that packages any uv project into
 ## Repository layout
 
 - `build-offline.bat`: Entry point. It runs `python -m odekake` with `uv run`, which installs this repository as an editable package.
-- `build-offline-gui.bat`: Opens the window (`python -m odekake --gui`) with `uvw run ... pythonw`, after `uv sync` in its console.
+- `build-offline-gui.bat`: Opens the window (`python -m odekake --gui`) with `uvw run ... pythonw` (or `.venv`'s `pythonw.exe` when `uvw` is not on PATH), after `uv sync` in its console.
 - `src/odekake/cli.py`: Command line entry point (arguments and the build flow). `src/odekake/__main__.py` calls it.
 - `src/odekake/*.py`: Implementation modules (settings, project inspection, WinPython, ZIP, logging, GUI).
 - `src/odekake/app.py` / `src/odekake/form.py`: The window (tkinter) and its logic that does not need tkinter (tested on Ubuntu too).
