@@ -203,7 +203,7 @@
 - `build-offline-gui.bat` は、コンソールで `uv sync` をしてから、`start` で `uvw run --no-sync pythonw -m odekake --gui` を起動して閉じる(利用者が「ウィンドウだけ」を希望した)。
   - `uvw` が PATH にないときは、`.venv\Scripts\pythonw.exe` を直接起動する。`uvw` は主な入れ方のどれにも入る(「確かめた事実」の「.bat と Windows」)が、入れ方や版によるばらつきに左右されないようにするため。`uvw` があるときにそちらを使うのは、uv の設定をそのまま反映させるため。
     - `cli.ENV_OVERRIDES` による環境変数の調整(`VIRTUAL_ENV` を外すなど)は、どちらの起動でも同じように効く。
-    - `PATH` は同じにならない。`uv run` は先頭に `.venv\Scripts` を足すが、直接起動では足されず、子プロセスにもそのまま渡る。依存のインストールと wheel のビルドでは使う Python をパスで指定し、PATH から探す `git` と `uv` は `.venv\Scripts` にないので、そろえる処理は入れない。
+    - `PATH` は同じにならない。`uv run` は先頭にプロジェクト環境の `Scripts`(既定では `.venv\Scripts`)を足すが、直接起動では足されず、子プロセスにもそのまま渡る。依存のインストールと wheel のビルドでは使う Python をパスで指定し、PATH から探す `git` と `uv` はその `Scripts` にないので、そろえる処理は入れない。
     - `UV_PROJECT_ENVIRONMENT` があるときは、直接起動せずに理由を出して止まる。venv の場所を cmd で求めると、相対パスの基準などで誤りやすいため。`uvw` がない場合との組み合わせはまれなので、認めた。
   - uv の段階の失敗は、コンソールに出して `pause` する。Python が動き出してからの失敗(設定ファイルの誤り、引数の誤り、tkinter がない)は、メッセージボックスに出し、`logs\` にも書く。ウィンドウのプロセスのコンソールは見えないため。
   - .bat なので、起動時にコンソールが一瞬出る。これは認めた。完全に出さないには .lnk か VBScript が要るが、.lnk は個人のパスを含み、VBScript は Windows で廃止が進んでいるので採らない。
