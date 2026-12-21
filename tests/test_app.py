@@ -172,6 +172,33 @@ def test_the_command_follows_the_form(window):
     assert "--groups dev gui" in window.command_var.get()
 
 
+def test_the_command_warning_follows_the_import_name(window):
+    label = window.command_warning_label
+    assert label.cget("text") == ""
+    window.import_var.set('a"b')
+    assert (
+        label.cget("text")
+        == 'The command may not reproduce values with " or %: --import-name'
+    )
+    window.import_var.set("")
+    assert label.cget("text") == ""
+
+
+def test_the_exclude_warning_and_the_command_follow_the_patterns(window):
+    label = window.exclude_warning_label
+    assert label.cget("text") == ""
+    window.exclude_text.insert("1.0", "docs/**\na,b")
+    wait_until(window, lambda: label.cget("text"))
+    assert (
+        label.cget("text")
+        == "A comma splits a pattern in two (same as --exclude a,b): a,b"
+    )
+    assert "--exclude docs/** a,b" in window.command_var.get()
+    window.exclude_text.delete("2.0", "end")
+    wait_until(window, lambda: not label.cget("text"))
+    assert "--exclude docs/** --no-" in window.command_var.get()
+
+
 def test_build_is_disabled_without_a_project_folder(window):
     window.project_var.set("")
     assert window.build_button.cget("state") == "disabled"

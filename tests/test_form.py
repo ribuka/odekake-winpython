@@ -370,8 +370,18 @@ class TestCommandArguments:
                 "virus_scan": True,
                 "python_version": "3.14",
             },
+            {"exclude": ("docs/**", "-foo"), "import_name": "-pkg"},
+            {"exclude": ("-a b", "docs/**", "tests", "--foo", "x"), "groups": ("-g",)},
+            {"project_root": "-sample", "output_dir": "-out", "remote_ref": "-ref"},
         ],
-        ids=["defaults", "empty lists", "every value changed"],
+        ids=[
+            "defaults",
+            "empty lists",
+            "every value changed",
+            "leading hyphen",
+            "leading hyphens between other values",
+            "leading hyphens in paths and the ref",
+        ],
     )
     def test_gives_the_same_settings_as_the_window_with_other_settings_files(
         self, changes, other_settings
@@ -419,6 +429,15 @@ class TestCommandArguments:
             "--no-virus-scan",
         ]
 
+    def test_joins_only_the_values_with_a_leading_hyphen_to_the_option(self):
+        argv = form.command_arguments(
+            form_values(exclude=("docs/**", "-foo"), import_name="-pkg")
+        )
+        start = argv.index("--exclude")
+        assert argv[start : start + 3] == ["--exclude", "docs/**", "--exclude=-foo"]
+        assert "--import-name=-pkg" in argv
+        assert "--import-name" not in argv
+
     def test_leaves_out_the_project_root_when_empty(self):
         assert "--project-root" not in form.command_arguments(
             form_values(project_root="")
@@ -426,9 +445,56 @@ class TestCommandArguments:
 
 
 @pytest.mark.parametrize(
+    ("changes", "options"),
+    [
+        ({"import_name": 'a"b'}, "--import-name"),
+        ({"output_dir": "D:\\100%"}, "--output-dir"),
+        (
+            {"import_name": 'a"b', "output_dir": "D:\\100%"},
+            "--output-dir, --import-name",
+        ),
+        ({"exclude": ("%a%", "docs/**", '-"b"')}, "--exclude"),
+        ({"project_root": "D:\\100%"}, "--project-root"),
+    ],
+    ids=["quote", "percent", "both", "several in one list", "project folder"],
+)
+def test_warns_about_the_options_with_a_quote_or_a_percent_sign(changes, options):
+    assert (
+        form.command_warning(form_values(**changes))
+        == f'The command may not reproduce values with " or %: {options}'
+    )
+
+
+def test_gives_no_command_warning_without_a_quote_or_a_percent_sign():
+    assert form.command_warning(form_values()) == ""
+
+
+@pytest.mark.parametrize(
+    ("patterns", "expected"),
+    [
+        ((), ""),
+        (("docs/**", "tests"), ""),
+        (
+            ("docs/**", "a,b"),
+            "A comma splits a pattern in two (same as --exclude a,b): a,b",
+        ),
+        (
+            ("c,d", "docs/**", "a,b"),
+            "A comma splits a pattern in two (same as --exclude a,b): c,d, a,b",
+        ),
+    ],
+    ids=["no patterns", "no commas", "one", "several"],
+)
+def test_warns_about_the_exclude_patterns_with_a_comma(patterns, expected):
+    assert form.exclude_warning(patterns) == expected
+
+
+@pytest.mark.parametrize(
     ("argument", "expected"),
     [
         ("", '""'),
+        ("--exclude=-foo", "--exclude=-foo"),
+        ("--exclude=-a b", '"--exclude=-a b"'),
         ("D:\\my work\\sample", '"D:\\my work\\sample"'),
         ("a&b", '"a&b"'),
         ("C:\\build projects\\", '"C:\\build projects\\\\"'),
@@ -438,6 +504,8 @@ class TestCommandArguments:
     ],
     ids=[
         "empty",
+        "option with a value",
+        "option with a value that has a space",
         "space",
         "ampersand",
         "trailing backslash",
@@ -460,6 +528,7 @@ def test_a_windows_program_reads_the_quoted_arguments_back():
         "",
         "--exclude",
         "a&b",
+        "--exclude=-a b",
     ]
     command = (
         f'"{sys.executable}" -c "import json, sys; print(json.dumps(sys.argv[1:]))" '
