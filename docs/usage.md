@@ -37,7 +37,7 @@ ZIP を作る PC の前提、対象プロジェクトの条件、実行のしか
 
 - 各項目の初期値は、設定ファイル(`config\settings.toml` と `settings.local.toml`)の値です。
 - 起動時にコンソールが一瞬だけ開き、すぐに閉じます。
-- `uvw`(uv に付属)が PATH にないときは、このリポジトリの `.venv` の Python で開きます。環境変数 `UV_PROJECT_ENVIRONMENT` を設定しているときは開けないので、理由を出して止まります。
+- `uvw`(uv に付属)が PATH にないときは、環境変数 `UV_PROJECT_ENVIRONMENT` が未設定で、このリポジトリに `.venv\Scripts\pythonw.exe` があれば、それで開きます。どちらかを満たさなければ、理由を出して止まります。
 - 画面で選んだ値は保存しません。同じ設定を何度も使う場合は、設定ファイルに書くか、Command 欄のコマンドを使います。
 - Command 欄には、同じビルドになる `build-offline.bat` のコマンドが出ます(`Copy` でコピー)。すべての設定を引数で書くので、設定ファイルが違う PC でも同じ結果になります。
   - ただし、Python が `Auto` のときは `--python-version` を書きません。
