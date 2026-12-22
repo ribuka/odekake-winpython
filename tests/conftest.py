@@ -52,6 +52,11 @@ def git(root, *args) -> str:
 
     A failing command raises subprocess.CalledProcessError.
     """
+    # git writes paths in UTF-8, which the default encoding on Windows cannot always decode
     return subprocess.run(
-        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     ).stdout.strip()
