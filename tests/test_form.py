@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 from conftest import write_text
@@ -591,6 +592,12 @@ class TestWindowState:
     def remembered(path, root) -> form.ProjectValues | None:
         return form.read_window_state(path).projects.get(form.project_key(root))
 
+    @staticmethod
+    def files_beside(path) -> list[str]:
+        """The files in the folder of the state file, without the lock file, which stays."""
+        names = os.listdir(os.path.dirname(path))
+        return [name for name in names if not name.endswith(".lock")]
+
     @pytest.mark.parametrize(
         "values",
         [
@@ -621,7 +628,7 @@ class TestWindowState:
                 "version": 1,
                 "projects": {form.project_key(root): STATE_ENTRY},
             }
-        assert os.listdir(os.path.dirname(path)) == ["window-state.json"]
+        assert self.files_beside(path) == ["window-state.json"]
 
     def test_keeps_the_other_projects(self, path, root, tmp_path):
         other = str(tmp_path / "other")
@@ -664,6 +671,8 @@ class TestWindowState:
             ("[]", "not an object"),
             ('{"projects": {}}', "version is not 1"),
             ('{"version": 2, "projects": {}}', "version is not 1"),
+            ('{"version": true, "projects": {}}', "version is not 1"),
+            ('{"version": 1.0, "projects": {}}', "version is not 1"),
             ('{"version": 1}', "projects is not an object"),
             ('{"version": 1, "projects": {"p": []}}', "the values of p are not"),
             ('{"version": 1, "projects": {"p": {}}}', "'groups' of p is missing"),
@@ -715,7 +724,44 @@ class TestWindowState:
         assert form.read_window_state(path).problem
         with pytest.raises(OSError, match="window-state"):
             form.remember_project(path, root, project_values())
-        assert os.listdir(os.path.dirname(path)) == ["window-state.json"]
+        assert self.files_beside(path) == ["window-state.json"]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="locks only on Windows")
+    def test_writing_at_the_same_time_keeps_every_project(self, path, tmp_path):
+        """Two windows can build at the same moment; each lock belongs to a file handle, as between processes."""
+        roots = [str(tmp_path / f"project{i}") for i in range(8)]
+        start = threading.Barrier(len(roots))
+        errors = []
+
+        def write(root):
+            start.wait(timeout=30)
+            try:
+                for _ in range(5):
+                    form.remember_project(path, root, project_values())
+            except OSError as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=write, args=(root,)) for root in roots]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert errors == []
+        assert set(form.read_window_state(path).projects) == {
+            form.project_key(root) for root in roots
+        }
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="locks only on Windows")
+    def test_gives_up_when_another_window_keeps_the_file(self, path, root, monkeypatch):
+        import msvcrt
+
+        form.remember_project(path, root, project_values())
+        monkeypatch.setattr(form, "LOCK_WAIT_SECONDS", 0.05)
+        with open(f"{path}.lock", "r+b") as f:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            with pytest.raises(OSError, match="another window is using"):
+                form.remember_project(path, root, project_values(import_name="new"))
+        assert self.remembered(path, root) == project_values()
 
 
 class TestProjectValues:

@@ -518,6 +518,11 @@ class BuildWindow:
             self._show_project_values(self.initial_project_values)
         return True
 
+    def _is_current_project(self) -> bool:
+        """Whether the folder field still names the last project folder that was read."""
+        root = self.project_var.get().strip()
+        return bool(root) and form.project_key(root) == self.project_key
+
     def _show_project_notes(self) -> None:
         """Shows the warnings about the project, and whether its values are those of its last build."""
         warnings = (
@@ -526,8 +531,7 @@ class BuildWindow:
             *self.summary.warnings,
         )
         self.warning_label.configure(text="\n".join(warnings))
-        root = self.project_var.get().strip()
-        if self.restored and root and form.project_key(root) == self.project_key:
+        if self.restored and self._is_current_project():
             self.restored_frame.grid()
         else:
             self.restored_frame.grid_remove()
@@ -535,6 +539,11 @@ class BuildWindow:
     def reset_to_settings(self) -> None:
         """Puts the initial values of the project in the form, and forgets those of its last build."""
         if self.building or self.project_key is None:
+            return
+        if not self._is_current_project():
+            # The folder field was edited but not read yet: clicking a button does not take the focus from it.
+            # The values in the state file are those of the previous project, which must stay.
+            self.refresh_project()
             return
         try:
             form.forget_project(self.state_path, self.project_key)
@@ -548,7 +557,12 @@ class BuildWindow:
         self.refresh_project(force=True)
 
     def _remember_project(self, values: form.FormValues) -> None:
-        """Remembers the values of the build that starts. A failure is logged and does not stop the build."""
+        """Remembers the values of the build that starts. A failure is logged and does not stop the build.
+
+        Does nothing for a folder that does not exist: its build fails, and the form does not have its values.
+        """
+        if not os.path.isdir(values.project_root):
+            return
         try:
             form.remember_project(
                 self.state_path, values.project_root, form.project_values(values)

@@ -555,6 +555,36 @@ class TestRememberedValues:
         state = form.read_window_state(str(state_path))
         assert state.projects == {form.project_key(str(other)): project_values()}
 
+    def test_a_build_of_a_folder_that_does_not_exist_keeps_its_last_values(
+        self, open_window, fake, tmp_path, state_path
+    ):
+        """Such as a project on a drive that is not connected: the form has the values of another project."""
+        moved = tmp_path / "moved"
+        form.remember_project(str(state_path), str(moved), project_values())
+        window = open_window()
+        window.project_var.set(str(moved))
+        build_once(window, fake)
+        state = form.read_window_state(str(state_path))
+        assert state.projects == {form.project_key(str(moved)): project_values()}
+
+    def test_reset_after_editing_the_folder_reads_it_and_forgets_nothing(
+        self, open_window, project, other, state_path
+    ):
+        """Clicking the button does not take the focus from the folder field, so the edit was not read yet."""
+        form.remember_project(str(state_path), str(project), project_values())
+        form.remember_project(
+            str(state_path), str(other), project_values(import_name="other")
+        )
+        window = open_window()
+        window.project_var.set(str(other))
+        window.reset_button.invoke()
+        assert window.import_var.get() == "other"
+        state = form.read_window_state(str(state_path))
+        assert set(state.projects) == {
+            form.project_key(str(project)),
+            form.project_key(str(other)),
+        }
+
     def test_a_cancelled_build_keeps_its_values(self, open_window, project, state_path):
         window = open_window()
         window.start_build()

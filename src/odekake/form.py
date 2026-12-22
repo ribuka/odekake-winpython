@@ -10,8 +10,10 @@ import contextlib
 import dataclasses
 import json
 import os
+import sys
+import time
 import tomllib
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Generator
 from dataclasses import dataclass, field
 
 from odekake import BuildError, cli, log, project, settings
@@ -346,6 +348,9 @@ def list_remote_branches(root: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 STATE_VERSION = 1
+# Longest wait for another window that is using the state file. It holds the file only for a moment.
+LOCK_WAIT_SECONDS = 2.0
+_LOCK_POLL_SECONDS = 0.02
 
 
 @dataclass(frozen=True)
@@ -463,6 +468,45 @@ def _parse_project_values(name: str, entry: object) -> ProjectValues:
     )
 
 
+def _lock(fd: int) -> None:
+    """Waits for the lock on the open file. Raises OSError when another process keeps it.
+
+    The lock goes away with the file handle, also when the process is ended. Only Windows, where the
+    window runs, has it.
+    """
+    if sys.platform != "win32":
+        return
+    import msvcrt
+
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as e:
+            if time.monotonic() >= deadline:
+                raise OSError("another window is using window-state.json") from e
+            time.sleep(_LOCK_POLL_SECONDS)
+        else:
+            return
+
+
+@contextlib.contextmanager
+def _exclusive(path: str) -> Generator[None, None, None]:
+    """Keeps other windows from using the state file meanwhile.
+
+    Without it, two windows that read, change, and replace the file at the same time would lose the
+    change of one, and a file that is being read cannot be replaced on Windows. Locks another file
+    (<path>.lock, which stays), because the state file itself is replaced.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        _lock(fd)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _load_projects(path: str) -> dict[str, ProjectValues]:
     """Reads the state file. Raises OSError when it cannot be read, and _InvalidStateError when its content is wrong."""
     with open(path, encoding="utf-8") as f:
@@ -472,7 +516,9 @@ def _load_projects(path: str) -> dict[str, ProjectValues]:
             raise _InvalidStateError(f"not valid JSON ({e})") from e
     if not isinstance(data, dict):
         raise _InvalidStateError("not an object")
-    if data.get("version") != STATE_VERSION:
+    version = data.get("version")
+    # true and 1.0 are equal to 1 in Python
+    if type(version) is not int or version != STATE_VERSION:
         raise _InvalidStateError(f"version is not {STATE_VERSION}")
     projects = data.get("projects")
     if not isinstance(projects, dict):
@@ -482,10 +528,11 @@ def _load_projects(path: str) -> dict[str, ProjectValues]:
 
 def read_window_state(path: str) -> WindowState:
     """Reads the remembered values. A file that cannot be used gives no values, with the reason."""
-    try:
-        return WindowState(_load_projects(path))
-    except FileNotFoundError:
+    if not os.path.exists(path):
         return WindowState({}, "the file does not exist", exists=False)
+    try:
+        with _exclusive(path):
+            return WindowState(_load_projects(path))
     except (OSError, _InvalidStateError) as e:
         return WindowState({}, str(e))
 
@@ -509,7 +556,6 @@ def _write_projects(path: str, projects: dict[str, ProjectValues]) -> None:
             name: dataclasses.asdict(values) for name, values in projects.items()
         },
     }
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     temporary = f"{path}.{os.getpid()}.tmp"
     try:
         with open(temporary, "w", encoding="utf-8", newline="\n") as f:
@@ -527,9 +573,10 @@ def remember_project(path: str, root: str, values: ProjectValues) -> None:
 
     Raises OSError when the file cannot be read or written.
     """
-    projects = _projects_to_update(path)
-    projects[project_key(root)] = values
-    _write_projects(path, projects)
+    with _exclusive(path):
+        projects = _projects_to_update(path)
+        projects[project_key(root)] = values
+        _write_projects(path, projects)
 
 
 def forget_project(path: str, root: str) -> None:
@@ -537,9 +584,10 @@ def forget_project(path: str, root: str) -> None:
 
     Raises OSError when the file cannot be read or written.
     """
-    projects = _projects_to_update(path)
-    if projects.pop(project_key(root), None) is not None:
-        _write_projects(path, projects)
+    with _exclusive(path):
+        projects = _projects_to_update(path)
+        if projects.pop(project_key(root), None) is not None:
+            _write_projects(path, projects)
 
 
 # ---------------------------------------------------------------------------
