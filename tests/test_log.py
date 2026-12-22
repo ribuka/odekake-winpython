@@ -2,6 +2,7 @@
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -183,13 +184,13 @@ class TestCancel:
 
     @pytest.fixture
     def fake_taskkill(self, monkeypatch):
-        """Returns a function that replaces taskkill; other commands still run."""
+        """Returns a function that replaces taskkill, given its time limit; other commands still run."""
         real_run = subprocess.run
 
-        def replace(taskkill: Callable[[], subprocess.CompletedProcess]) -> None:
+        def replace(taskkill: Callable[[float], subprocess.CompletedProcess]) -> None:
             def run(command, **kwargs):
                 if command[0] == "taskkill":
-                    return taskkill()
+                    return taskkill(kwargs["timeout"])
                 return real_run(command, **kwargs)
 
             monkeypatch.setattr(log.subprocess, "run", run)
@@ -202,7 +203,9 @@ class TestCancel:
     ):
         """The command is still running after taskkill failed; the reason is logged."""
         fake_taskkill(
-            lambda: subprocess.CompletedProcess([], 1, "", "ERROR: Access is denied.")
+            lambda _timeout: subprocess.CompletedProcess(
+                [], 1, "", "ERROR: Access is denied."
+            )
         )
         pid_file = tmp_path / "pid.txt"
         code = (
@@ -224,12 +227,84 @@ class TestCancel:
         ]
 
     @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
+    @pytest.mark.parametrize("capture", [True, False])
+    @pytest.mark.parametrize("parent_ends_first", [True, False])
+    def test_ends_even_when_a_descendant_keeps_the_output_open(
+        self,
+        capture,
+        parent_ends_first,
+        cancel_when_written,
+        fake_taskkill,
+        tmp_path,
+        logs,
+    ):
+        """A descendant that inherited the output and cannot be stopped does not keep run waiting; the reason is logged."""
+        fake_taskkill(
+            lambda _timeout: subprocess.CompletedProcess(
+                [], 1, "", "ERROR: Access is denied."
+            )
+        )
+        pid_file = tmp_path / "pid.txt"
+        code = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(p.pid, file=open(sys.argv[1], 'w'), flush=True); "
+            + ("" if parent_ends_first else "p.wait()")
+        )
+        cancel_when_written(pid_file)
+        start = time.monotonic()
+        try:
+            with pytest.raises(BuildCancelled):
+                log.run(
+                    os.path.join(sys.base_prefix, "python.exe"),
+                    ["-c", code, str(pid_file)],
+                    capture=capture,
+                )
+            assert time.monotonic() - start < 10
+            assert is_running(int(pid_file.read_text()))
+            assert re.match(
+                r"Processes started by the command may still be running \(PID \d+\): "
+                r"ERROR: Access is denied\.$",
+                logs[-1],
+            )
+        finally:
+            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
+    def test_stops_the_command_within_the_wait_of_the_window_when_taskkill_hangs(
+        self, cancel_when_written, fake_taskkill, tmp_path
+    ):
+        """The time limit given to taskkill leaves time for the other way to stop the command."""
+        app = pytest.importorskip("odekake.app")
+        timeouts: list[float] = []
+
+        def hang(timeout: float):
+            timeouts.append(timeout)
+            raise subprocess.TimeoutExpired("taskkill", timeout)
+
+        fake_taskkill(hang)
+        started = tmp_path / "started.txt"
+        code = (
+            "import sys, time; print('started', file=open(sys.argv[1], 'w'), flush=True); "
+            "time.sleep(60)"
+        )
+        cancel_when_written(started)
+        start = time.monotonic()
+        with pytest.raises(BuildCancelled):
+            log.run(
+                os.path.join(sys.base_prefix, "python.exe"), ["-c", code, str(started)]
+            )
+        elapsed = time.monotonic() - start
+        assert len(timeouts) == 1
+        assert timeouts[0] + elapsed < app.CLOSE_WAIT_SECONDS
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
     def test_a_request_does_not_wait_for_taskkill(self, fake_taskkill, tmp_path):
         """The window makes the request in the thread that draws it."""
         entered, release = threading.Event(), threading.Event()
         finished: list[bool] = []
 
-        def taskkill():
+        def taskkill(_timeout: float):
             entered.set()
             finished.append(release.wait(timeout=30))
             return subprocess.CompletedProcess([], 1, "", "slow")

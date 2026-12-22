@@ -26,14 +26,16 @@ _buffer: list[str] = []
 _buffer_sink_id: int | None = None
 _path: str | None = None
 
-# Name of the thread that stops the running commands after request_cancel
-STOP_THREAD_NAME = "stop-commands"
-# Longest wait for taskkill before stopping only the command itself
-_STOP_TIMEOUT_SECONDS = 10
+# Prefix of the names of the threads that read the output of the commands and stop them
+THREAD_PREFIX = "odekake-command"
+# Longest waits for taskkill, and then for the output to end. Together they must stay below
+# app.CLOSE_WAIT_SECONDS, or closing the window would end the process before the command is stopped.
+_TASKKILL_TIMEOUT_SECONDS = 5
+_OUTPUT_END_SECONDS = 2
 _cancel_requested = threading.Event()
-# Held while starting a command, so that a cancel request either prevents the start or sees the process
-_processes_lock = threading.Lock()
-_processes: set[subprocess.Popen[str]] = set()
+# Held while starting a command, so that a cancel request either prevents the start or sees the command
+_commands_lock = threading.Lock()
+_commands: "set[_Command]" = set()
 
 
 def _console_format(record) -> str:
@@ -115,9 +117,7 @@ def request_cancel() -> None:
     for the commands to end, so that the window stays responsive.
     """
     _cancel_requested.set()
-    threading.Thread(
-        target=_stop_running_processes, name=STOP_THREAD_NAME, daemon=True
-    ).start()
+    _start_thread(_stop_running_commands, "stop")
 
 
 def reset_cancel() -> None:
@@ -131,49 +131,117 @@ def check_cancelled() -> None:
         raise BuildCancelled
 
 
-def _stop_running_processes() -> None:
-    with _processes_lock:
-        # After reset_cancel, the processes are those of the next build
-        running = list(_processes) if _cancel_requested.is_set() else []
-    for process in running:
+class _Command:
+    """A running command, whose output is read in a thread of its own.
+
+    A descendant that cannot be stopped keeps the output open, so run waits for finished instead of
+    the end of the output: it is set when the command and its output have ended, or by abandon.
+    """
+
+    def __init__(
+        self, process: subprocess.Popen[str], capture: bool, input_text: str | None
+    ):
+        self.process = process
+        self.capture = capture
+        self.input_text = input_text
+        self.finished = threading.Event()
+        self.abandoned = False
+        # Set by read_output: the output with capture, and the error that ended the reading
+        self.stdout: str | None = None
+        self.error: Exception | None = None
+
+    def abandon(self) -> None:
+        """Ends the wait of run, and stops logging the output."""
+        self.abandoned = True
+        self.finished.set()
+
+    def read_output(self) -> None:
+        """Passes the input, reads the output to its end, and waits for the command to end."""
         try:
-            _stop_process_tree(process)
+            with self.process:
+                if self.capture:
+                    self._capture_output()
+                else:
+                    self._log_output()
         except OSError as e:
-            write_log(
-                f"Cannot stop the running command (PID {process.pid}): {e}", color="red"
-            )
+            self.error = e
+        except Exception as e:
+            self.error = e
+            raise
+        finally:
+            self.finished.set()
+
+    def _capture_output(self) -> None:
+        self.stdout, stderr = self.process.communicate(self.input_text)
+        for line in stderr.splitlines():
+            self._log_line(line)
+
+    def _log_output(self) -> None:
+        # _start_command makes stdout a PIPE, and stdin too when there is an input, so they are not None.
+        if self.input_text is not None:
+            assert self.process.stdin is not None
+            self.process.stdin.write(self.input_text)
+            self.process.stdin.close()
+        assert self.process.stdout is not None
+        for line in self.process.stdout:
+            self._log_line(line.rstrip("\r\n"))
+
+    def _log_line(self, line: str) -> None:
+        # The log may already be that of the next build
+        if not self.abandoned:
+            write_log(line)
 
 
-def _stop_process_tree(process: subprocess.Popen[str]) -> None:
-    if sys.platform != "win32":
-        process.kill()
-        return
-    # Popen.kill would leave the processes the command started, such as those of uv
-    failure = _run_taskkill(process.pid)
-    if failure is None:
-        return
-    try:
-        # taskkill also fails when the command has just ended by itself
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
+def _start_thread(target: Callable[[], None], name: str) -> None:
+    threading.Thread(target=target, name=f"{THREAD_PREFIX}-{name}", daemon=True).start()
+
+
+def _stop_running_commands() -> None:
+    with _commands_lock:
+        # After reset_cancel, the commands are those of the next build
+        running = list(_commands) if _cancel_requested.is_set() else []
+    for command in running:
+        _stop_command(command)
+
+
+def _stop_command(command: _Command) -> None:
+    """Stops the command with its descendants, and ends the wait of run even when some cannot be stopped."""
+    process = command.process
+    failure = _kill_tree(process)
+    # taskkill also fails when the command has just ended by itself
+    if failure is not None and process.poll() is None:
         write_log(
             f"taskkill failed, so only the command itself is stopped (PID {process.pid}): {failure}",
             color="yellow",
         )
-        process.kill()
+        try:
+            process.kill()
+        except OSError as e:
+            write_log(f"Cannot stop the command (PID {process.pid}): {e}", color="red")
+    if not command.finished.wait(timeout=_OUTPUT_END_SECONDS):
+        write_log(
+            f"Processes started by the command may still be running (PID {process.pid}): "
+            f"{failure or 'the output is still open'}",
+            color="yellow",
+        )
+        command.abandon()
 
 
-def _run_taskkill(pid: int) -> str | None:
+def _kill_tree(process: subprocess.Popen[str]) -> str | None:
     """Ends the process and its descendants. Returns the reason when taskkill fails, and None otherwise."""
+    if sys.platform != "win32":
+        process.kill()
+        return None
+    # Popen.kill would leave the processes the command started, such as those of uv
     try:
         result = subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             encoding="oem",
             errors="replace",
-            timeout=_STOP_TIMEOUT_SECONDS,
+            timeout=_TASKKILL_TIMEOUT_SECONDS,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -183,49 +251,41 @@ def _run_taskkill(pid: int) -> str | None:
     return result.stderr.strip() or f"exit code {result.returncode}"
 
 
-def _start_process(
-    command: list[str], capture: bool, has_input: bool, env: dict[str, str] | None
-) -> subprocess.Popen[str]:
+def _start_command(
+    args: list[str], capture: bool, input_text: str | None, env: dict[str, str] | None
+) -> _Command:
     """Starts a command that request_cancel can stop. Raises BuildCancelled when already requested."""
     no_input = None if capture else subprocess.DEVNULL
-    with _processes_lock:
+    with _commands_lock:
         check_cancelled()
         process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE if has_input else no_input,
+            args,
+            stdin=no_input if input_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if capture else subprocess.STDOUT,
             encoding="utf-8",
             errors="replace",
             env=env,
         )
-        _processes.add(process)
-    return process
+        command = _Command(process, capture, input_text)
+        _commands.add(command)
+    _start_thread(command.read_output, "output")
+    return command
 
 
-def _capture_output(process: subprocess.Popen[str], input_text: str | None) -> str:
-    """Waits for the process, logs its stderr, and returns its stdout."""
+def _wait_for(command: _Command) -> None:
+    """Waits until the command has finished or is abandoned. Raises the error that ended the reading."""
     try:
-        stdout, stderr = process.communicate(input_text)
+        command.finished.wait()
     except BaseException:
-        # Such as Ctrl+C: do not leave the command running (same as subprocess.run)
-        process.kill()
+        # Such as Ctrl+C: do not leave the command running
+        command.process.kill()
         raise
-    for line in stderr.splitlines():
-        write_log(line)
-    return stdout
-
-
-def _log_output(process: subprocess.Popen[str], input_text: str | None) -> None:
-    """Logs the output of the process line by line until it ends."""
-    # _start_process makes stdout a PIPE, and stdin too when there is an input, so they are not None.
-    if input_text is not None:
-        assert process.stdin is not None
-        process.stdin.write(input_text)
-        process.stdin.close()
-    assert process.stdout is not None
-    for line in process.stdout:
-        write_log(line.rstrip("\r\n"))
+    finally:
+        with _commands_lock:
+            _commands.discard(command)
+    if command.error is not None:
+        raise command.error
 
 
 @overload
@@ -266,28 +326,18 @@ def run(
     check_cancelled()
     write_log(f"> {file_path} {' '.join(args)}", color="gray")
     child_env = {**os.environ, **env} if env else None
-    stdout = None
     # The output of uv, pip (PYTHONIOENCODING=utf-8), and git (core.quotepath=off) is UTF-8
     try:
-        with _start_process(
-            [file_path, *args], capture, input_text is not None, child_env
-        ) as process:
-            try:
-                if capture:
-                    stdout = _capture_output(process, input_text)
-                else:
-                    _log_output(process, input_text)
-                code = process.wait()
-            finally:
-                with _processes_lock:
-                    _processes.discard(process)
+        command = _start_command([file_path, *args], capture, input_text, child_env)
+        _wait_for(command)
     except OSError as e:
         # Stopping a command that is still reading its input breaks the pipe
         check_cancelled()
         raise BuildError(f"Cannot run the external command: {file_path}\n{e}") from e
     check_cancelled()
+    code = command.process.returncode
     if code != 0:
         raise BuildError(
             f"External command failed (exit code {code}): {file_path} {' '.join(args)}"
         )
-    return stdout
+    return command.stdout

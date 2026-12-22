@@ -21,8 +21,8 @@ def no_cancel_request():
     """Withdraws a cancel request the test made: it is shared by the process and would stop later tests' commands."""
     yield
     for thread in threading.enumerate():
-        if thread.name == log.STOP_THREAD_NAME:
-            thread.join()
+        if thread.name.startswith(log.THREAD_PREFIX):
+            thread.join(timeout=30)
     log.reset_cancel()
 
 

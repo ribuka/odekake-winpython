@@ -29,7 +29,8 @@ COLORS = {
     "gray": "#757575",
 }
 POLL_MS = 100
-# Longest wait for a cancelled build before closing: a stage that cannot be stopped must not keep the window open
+# Longest wait for a cancelled build before closing: a stage that cannot be stopped must not keep the window open.
+# It leaves log time to stop the running command in another way when taskkill does not respond.
 CLOSE_WAIT_SECONDS = 10.0
 
 ExecuteFunction = Callable[
