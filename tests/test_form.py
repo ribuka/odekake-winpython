@@ -751,6 +751,13 @@ class TestWindowState:
             form.project_key(root) for root in roots
         }
 
+    def test_reading_leaves_no_file_behind(self, path, root):
+        """Reading must work also where the user cannot write."""
+        text = json.dumps({"version": 1, "projects": {}})
+        write_text(path, text)
+        assert form.read_window_state(path) == form.WindowState({})
+        assert os.listdir(os.path.dirname(path)) == ["window-state.json"]
+
     @pytest.mark.skipif(sys.platform != "win32", reason="locks only on Windows")
     def test_gives_up_when_another_window_keeps_the_file(self, path, root, monkeypatch):
         import msvcrt
@@ -761,7 +768,7 @@ class TestWindowState:
             msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
             with pytest.raises(OSError, match="another window is using"):
                 form.remember_project(path, root, project_values(import_name="new"))
-        assert self.remembered(path, root) == project_values()
+            assert self.remembered(path, root) == project_values()
 
 
 class TestProjectValues:

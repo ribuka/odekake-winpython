@@ -18,6 +18,7 @@ from odekake import BuildCancelled, cli, form, log
 if sys.platform != "win32":
     pytest.skip("needs tkinter with a display (Windows)", allow_module_level=True)
 
+import msvcrt
 import tkinter as tk
 
 from odekake import app
@@ -620,16 +621,38 @@ class TestRememberedValues:
     def test_gives_no_warning_before_the_first_build(self, window):
         assert window.warning_label.cget("text") == ""
 
+    @pytest.mark.parametrize("since_opening", [True, False])
     def test_builds_even_when_the_values_cannot_be_written(
-        self, open_window, fake, state_path
+        self, open_window, fake, state_path, since_opening
     ):
-        state_path.mkdir(parents=True)
+        """A folder with the name of the state file cannot be replaced, there from the start or not."""
+        if since_opening:
+            state_path.mkdir(parents=True)
         window = open_window()
+        state_path.mkdir(parents=True, exist_ok=True)
         build_once(window, fake)
         assert len(fake.calls) == 1
         line = text_of(window.log_text).split("\n")[0]
         assert line.startswith("Could not remember the values for this project: ")
         assert "yellow" in window.log_text.tag_names("1.0")
+
+    def test_a_build_keeps_the_values_that_could_not_be_read(
+        self, open_window, fake, project, state_path, monkeypatch
+    ):
+        """The form has the initial values then, which must not replace those of the last build."""
+        monkeypatch.setattr(form, "IN_USE_WAIT_SECONDS", 0.05)
+        form.remember_project(str(state_path), str(project), project_values())
+        with open(state_path, "r+b") as f:
+            # Windows refuses to read a locked part of a file
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            window = open_window()
+        assert "Ignored .build\\window-state.json" in window.warning_label.cget("text")
+        assert shown_values(window) == SETTINGS_VALUES
+        build_once(window, fake)
+        assert len(fake.calls) == 1
+        assert "Could not remember the values" in text_of(window.log_text)
+        state = form.read_window_state(str(state_path))
+        assert state.projects == {form.project_key(str(project)): project_values()}
 
     def test_reset_works_even_when_the_values_cannot_be_forgotten(
         self, open_window, project, state_path

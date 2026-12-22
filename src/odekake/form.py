@@ -15,8 +15,11 @@ import time
 import tomllib
 from collections.abc import Callable, Collection, Generator
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 from odekake import BuildError, cli, log, project, settings
+
+T = TypeVar("T")
 
 AUTO = "Auto"
 
@@ -348,9 +351,11 @@ def list_remote_branches(root: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 STATE_VERSION = 1
-# Longest wait for another window that is using the state file. It holds the file only for a moment.
+# Longest wait for another window that is changing the state file, which takes only a moment
 LOCK_WAIT_SECONDS = 2.0
-_LOCK_POLL_SECONDS = 0.02
+# Longest wait for the state file itself: while a program has it open, Windows may refuse to open or replace it
+IN_USE_WAIT_SECONDS = 0.5
+_RETRY_SECONDS = 0.02
 
 
 @dataclass(frozen=True)
@@ -358,12 +363,14 @@ class WindowState:
     """The remembered values, keyed by project_key.
 
     When the file cannot be used, projects is empty and problem says why. exists tells a file that
-    cannot be used from one that is not there yet, which is not worth a warning.
+    cannot be used from one that is not there yet, which is not worth a warning. readable is False when
+    the file could not be read (such as while in use), so that it may have values that are not in projects.
     """
 
     projects: dict[str, ProjectValues]
     problem: str = ""
     exists: bool = True
+    readable: bool = True
 
     @property
     def warning(self) -> str:
@@ -468,6 +475,18 @@ def _parse_project_values(name: str, entry: object) -> ProjectValues:
     )
 
 
+def _retry_while_in_use(action: Callable[[], T], seconds: float) -> T:
+    """Runs the action again for up to the given time while it raises PermissionError."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_RETRY_SECONDS)
+
+
 def _lock(fd: int) -> None:
     """Waits for the lock on the open file. Raises OSError when another process keeps it.
 
@@ -478,25 +497,21 @@ def _lock(fd: int) -> None:
         return
     import msvcrt
 
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    while True:
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError as e:
-            if time.monotonic() >= deadline:
-                raise OSError("another window is using window-state.json") from e
-            time.sleep(_LOCK_POLL_SECONDS)
-        else:
-            return
+    try:
+        _retry_while_in_use(
+            lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1), LOCK_WAIT_SECONDS
+        )
+    except PermissionError as e:
+        raise OSError("another window is using window-state.json") from e
 
 
 @contextlib.contextmanager
 def _exclusive(path: str) -> Generator[None, None, None]:
-    """Keeps other windows from using the state file meanwhile.
+    """Keeps other windows from changing the state file meanwhile.
 
     Without it, two windows that read, change, and replace the file at the same time would lose the
-    change of one, and a file that is being read cannot be replaced on Windows. Locks another file
-    (<path>.lock, which stays), because the state file itself is replaced.
+    change of one. Locks another file (<path>.lock, which stays), because the state file itself is
+    replaced. Only reading needs no lock: the file is replaced at once, so it is always complete.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT)
@@ -509,11 +524,15 @@ def _exclusive(path: str) -> Generator[None, None, None]:
 
 def _load_projects(path: str) -> dict[str, ProjectValues]:
     """Reads the state file. Raises OSError when it cannot be read, and _InvalidStateError when its content is wrong."""
-    with open(path, encoding="utf-8") as f:
-        try:
-            data = json.load(f)
-        except ValueError as e:
-            raise _InvalidStateError(f"not valid JSON ({e})") from e
+
+    def read() -> object:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    try:
+        data = _retry_while_in_use(read, IN_USE_WAIT_SECONDS)
+    except ValueError as e:
+        raise _InvalidStateError(f"not valid JSON ({e})") from e
     if not isinstance(data, dict):
         raise _InvalidStateError("not an object")
     version = data.get("version")
@@ -528,13 +547,14 @@ def _load_projects(path: str) -> dict[str, ProjectValues]:
 
 def read_window_state(path: str) -> WindowState:
     """Reads the remembered values. A file that cannot be used gives no values, with the reason."""
-    if not os.path.exists(path):
-        return WindowState({}, "the file does not exist", exists=False)
     try:
-        with _exclusive(path):
-            return WindowState(_load_projects(path))
-    except (OSError, _InvalidStateError) as e:
+        return WindowState(_load_projects(path))
+    except FileNotFoundError:
+        return WindowState({}, "the file does not exist", exists=False)
+    except _InvalidStateError as e:
         return WindowState({}, str(e))
+    except OSError as e:
+        return WindowState({}, str(e), readable=False)
 
 
 def _projects_to_update(path: str) -> dict[str, ProjectValues]:
@@ -561,7 +581,7 @@ def _write_projects(path: str, projects: dict[str, ProjectValues]) -> None:
         with open(temporary, "w", encoding="utf-8", newline="\n") as f:
             # Non-ASCII characters are escaped: a path may have a character that UTF-8 cannot encode
             json.dump(data, f, indent=2)
-        os.replace(temporary, path)
+        _retry_while_in_use(lambda: os.replace(temporary, path), IN_USE_WAIT_SECONDS)
     except OSError:
         with contextlib.suppress(OSError):
             os.remove(temporary)

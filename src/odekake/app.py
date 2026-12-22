@@ -100,6 +100,7 @@ class BuildWindow:
         # The last project folder that was read (form.project_key), and what its remembered values gave
         self.project_key: str | None = None
         self.restored = False
+        self.state_readable = True
         self.state_warnings: tuple[str, ...] = ()
         self.selected_groups: set[str] = set()
         self.selected_extras: set[str] = set()
@@ -505,6 +506,7 @@ class BuildWindow:
         is_first = self.project_key is None
         self.project_key = key
         state = form.read_window_state(self.state_path)
+        self.state_readable = state.readable
         self.state_warnings = (state.warning,) if state.warning else ()
         remembered = state.projects.get(key)
         self.restored = remembered is not None
@@ -560,8 +562,16 @@ class BuildWindow:
         """Remembers the values of the build that starts. A failure is logged and does not stop the build.
 
         Does nothing for a folder that does not exist: its build fails, and the form does not have its values.
+        Does not replace values that could not be read when the project was opened: the user has not seen them.
         """
         if not os.path.isdir(values.project_root):
+            return
+        if not self.state_readable:
+            self._append_log(
+                "Could not remember the values for this project: "
+                "those of its last build could not be read, and are kept",
+                "yellow",
+            )
             return
         try:
             form.remember_project(
