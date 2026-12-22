@@ -880,7 +880,9 @@ def execute(
         set_environment(saved_env)
 
 
-def open_window(args: argparse.Namespace, cfg: settings.Settings) -> None:
+def open_window(
+    args: argparse.Namespace, given: dict[str, object], cfg: settings.Settings
+) -> None:
     """Opens the window (odekake.app) and returns when it is closed."""
     try:
         # Imported here, so that tkinter is loaded only when the window is used
@@ -893,17 +895,19 @@ def open_window(args: argparse.Namespace, cfg: settings.Settings) -> None:
             "Specify the folder with --project-root."
         ) from e
     try:
-        app.run(args, cfg)
+        app.run(args, given, cfg)
     except app.tk.TclError as e:
         # Such as when Tk cannot start (its library is missing). Errors in the callbacks of an open
         # window do not get here: the window shows them itself (app.BuildWindow.report_callback_exception).
         raise BuildError(f"Cannot open the window: {e}") from e
 
 
-def run_window(args: argparse.Namespace, cfg: settings.Settings) -> int:
+def run_window(
+    args: argparse.Namespace, given: dict[str, object], cfg: settings.Settings
+) -> int:
     """Opens the window and returns the exit code: 1 when it cannot be opened."""
     try:
-        open_window(args, cfg)
+        open_window(args, given, cfg)
     except BuildError as e:
         report_startup_failure(str(e), with_traceback=True)
         return 1
@@ -935,5 +939,5 @@ def main(argv: list[str]) -> int:
             report_failure(Build(args, given), e)
         return 1
     if args.gui or cfg["startup_ui"] == "window":
-        return run_window(args, cfg)
+        return run_window(args, given, cfg)
     return execute(args, given, cfg)[0]

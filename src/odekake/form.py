@@ -1,16 +1,25 @@
 """The logic of the window (odekake.app) that does not need tkinter.
 
-Reads the summary of the target project, lists the remote branches, and turns the values of the form
-into the arguments of a build and into the equivalent command line. Tested on any OS.
+Reads the summary of the target project, lists the remote branches, turns the values of the form
+into the arguments of a build and into the equivalent command line, and remembers the values of the
+last build of each project. Tested on any OS.
 """
 
 import argparse
+import contextlib
+import dataclasses
+import json
 import os
+import sys
+import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Generator
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 from odekake import BuildError, cli, log, project, settings
+
+T = TypeVar("T")
 
 AUTO = "Auto"
 
@@ -62,6 +71,26 @@ class FormValues:
 
 
 @dataclass(frozen=True)
+class ProjectValues:
+    """The values of the form that belong to one project, which the window remembers for each project.
+
+    The fields have the names of FormValues and of the settings. groups and extras may name what the
+    project does not have (see visible_choices).
+    """
+
+    groups: tuple[str, ...]
+    extras: tuple[str, ...]
+    exclude: tuple[str, ...]
+    import_name: str
+    python_version: str | None
+    source: str
+    remote_ref: str
+
+
+PROJECT_VALUE_KEYS = tuple(f.name for f in dataclasses.fields(ProjectValues))
+
+
+@dataclass(frozen=True)
 class InitialValues:
     """What the window starts with: the form values, the selected groups and extras, and warnings.
 
@@ -90,6 +119,18 @@ class ProjectSummary:
     )
 
 
+def _supported_python(
+    version: str | None, origin: str
+) -> tuple[str | None, tuple[str, ...]]:
+    """Returns the minor version the form can select, or None (Auto), with a warning when it is not supported."""
+    if not version:
+        return None, ()
+    minor = project.minor_of(version)
+    if minor in cli.WINPYTHON_TABLE:
+        return minor, ()
+    return None, (f"Python {version} from {origin} is not supported; using {AUTO}",)
+
+
 def initial_values(args: argparse.Namespace, cfg: settings.Settings) -> InitialValues:
     """Takes the initial form values from the arguments and the effective settings.
 
@@ -100,16 +141,9 @@ def initial_values(args: argparse.Namespace, cfg: settings.Settings) -> InitialV
     cfg
         The effective settings (settings files and arguments).
     """
-    warnings = []
-    python_version = None
-    if args.python_version:
-        minor = project.minor_of(args.python_version)
-        if minor in cli.WINPYTHON_TABLE:
-            python_version = minor
-        else:
-            warnings.append(
-                f"Python {args.python_version} from --python-version is not supported; using {AUTO}"
-            )
+    python_version, warnings = _supported_python(
+        args.python_version, "--python-version"
+    )
     values = FormValues(
         project_root=args.project_root or "",
         source=cfg["source"],
@@ -127,7 +161,7 @@ def initial_values(args: argparse.Namespace, cfg: settings.Settings) -> InitialV
         python_version=python_version,
     )
     return InitialValues(
-        values, frozenset(cfg["groups"]), frozenset(cfg["extras"]), tuple(warnings)
+        values, frozenset(cfg["groups"]), frozenset(cfg["extras"]), warnings
     )
 
 
@@ -310,6 +344,270 @@ def list_remote_branches(root: str) -> list[str]:
         if line.startswith("refs/remotes/")
     ]
     return [name for name in names if not name.endswith("/HEAD")]
+
+
+# ---------------------------------------------------------------------------
+# The values of the last build of each project
+# ---------------------------------------------------------------------------
+
+STATE_VERSION = 1
+# Longest wait for another window that is changing the state file, which takes only a moment
+LOCK_WAIT_SECONDS = 2.0
+# Longest wait for the state file itself: while a program has it open, Windows may refuse to open or replace it
+IN_USE_WAIT_SECONDS = 0.5
+_RETRY_SECONDS = 0.02
+
+
+@dataclass(frozen=True)
+class WindowState:
+    """The remembered values, keyed by project_key.
+
+    When the file cannot be used, projects is empty and problem says why. exists tells a file that
+    cannot be used from one that is not there yet, which is not worth a warning. readable is False when
+    the file could not be read (such as while in use), so that it may have values that are not in projects.
+    """
+
+    projects: dict[str, ProjectValues]
+    problem: str = ""
+    exists: bool = True
+    readable: bool = True
+
+    @property
+    def warning(self) -> str:
+        """The warning the window shows, or ""."""
+        if not self.problem or not self.exists:
+            return ""
+        return f"Ignored .build\\window-state.json: {self.problem}"
+
+
+class _InvalidStateError(Exception):
+    """The content of the state file is wrong. The message is the reason."""
+
+
+def project_key(root: str) -> str:
+    """Returns the key of the project folder: the same for every way to write its path."""
+    return os.path.normcase(os.path.abspath(root))
+
+
+def project_values(values: FormValues) -> ProjectValues:
+    """Takes the values to remember from the form."""
+    return ProjectValues(**{key: getattr(values, key) for key in PROJECT_VALUE_KEYS})
+
+
+def initial_project_values(initial: InitialValues) -> ProjectValues:
+    """Takes the values of a project that come from the settings files and the arguments."""
+    return dataclasses.replace(
+        project_values(initial.values),
+        groups=tuple(sorted(initial.groups)),
+        extras=tuple(sorted(initial.extras)),
+    )
+
+
+def apply_project_values(values: FormValues, applied: ProjectValues) -> FormValues:
+    """Returns the form with the values of a project, and the other values as they are.
+
+    groups and extras may then name what the project does not have, until the form shows its choices.
+    """
+    changes = {key: getattr(applied, key) for key in PROJECT_VALUE_KEYS}
+    return dataclasses.replace(values, **changes)
+
+
+def values_to_restore(
+    remembered: ProjectValues, initial: ProjectValues, given: Collection[str]
+) -> tuple[ProjectValues, tuple[str, ...]]:
+    """Returns the remembered values to put in the form, and warnings.
+
+    Parameters
+    ----------
+    remembered
+        The values of the last build of the project.
+    initial
+        See initial_project_values.
+    given
+        The setting keys whose initial value takes priority (those given as arguments).
+    """
+    python_version, warnings = _supported_python(
+        remembered.python_version, "the last build"
+    )
+    if "python_version" in given:
+        warnings = ()
+    changes: dict[str, object] = {"python_version": python_version}
+    changes.update(
+        {key: getattr(initial, key) for key in PROJECT_VALUE_KEYS if key in given}
+    )
+    return dataclasses.replace(remembered, **changes), warnings
+
+
+def _string_entry(name: str, entry: dict, key: str) -> str:
+    value = entry[key]
+    if not isinstance(value, str):
+        raise _InvalidStateError(f"'{key}' of {name} is not a string")
+    return value
+
+
+def _strings_entry(name: str, entry: dict, key: str) -> tuple[str, ...]:
+    value = entry[key]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _InvalidStateError(f"'{key}' of {name} is not an array of strings")
+    return tuple(value)
+
+
+def _parse_project_values(name: str, entry: object) -> ProjectValues:
+    """Checks one project in the state file. Raises _InvalidStateError with the reason."""
+    if not isinstance(entry, dict):
+        raise _InvalidStateError(f"the values of {name} are not an object")
+    for key in PROJECT_VALUE_KEYS:
+        if key not in entry:
+            raise _InvalidStateError(f"'{key}' of {name} is missing")
+    if entry["source"] not in ("worktree", "remote"):
+        raise _InvalidStateError(f"'source' of {name} is not worktree or remote")
+    is_auto = entry["python_version"] is None
+    return ProjectValues(
+        groups=_strings_entry(name, entry, "groups"),
+        extras=_strings_entry(name, entry, "extras"),
+        exclude=_strings_entry(name, entry, "exclude"),
+        import_name=_string_entry(name, entry, "import_name"),
+        python_version=None
+        if is_auto
+        else _string_entry(name, entry, "python_version"),
+        source=_string_entry(name, entry, "source"),
+        remote_ref=_string_entry(name, entry, "remote_ref"),
+    )
+
+
+def _retry_while_in_use(action: Callable[[], T], seconds: float) -> T:
+    """Runs the action again for up to the given time while it raises PermissionError."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_RETRY_SECONDS)
+
+
+def _lock(fd: int) -> None:
+    """Waits for the lock on the open file. Raises OSError when another process keeps it.
+
+    The lock goes away with the file handle, also when the process is ended. Only Windows, where the
+    window runs, has it.
+    """
+    if sys.platform != "win32":
+        return
+    import msvcrt
+
+    try:
+        _retry_while_in_use(
+            lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, 1), LOCK_WAIT_SECONDS
+        )
+    except PermissionError as e:
+        raise OSError("another window is using window-state.json") from e
+
+
+@contextlib.contextmanager
+def _exclusive(path: str) -> Generator[None, None, None]:
+    """Keeps other windows from changing the state file meanwhile.
+
+    Without it, two windows that read, change, and replace the file at the same time would lose the
+    change of one. Locks another file (<path>.lock, which stays), because the state file itself is
+    replaced. Only reading needs no lock: the file is replaced at once, so it is always complete.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        _lock(fd)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _load_projects(path: str) -> dict[str, ProjectValues]:
+    """Reads the state file. Raises OSError when it cannot be read, and _InvalidStateError when its content is wrong."""
+
+    def read() -> object:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    try:
+        data = _retry_while_in_use(read, IN_USE_WAIT_SECONDS)
+    except ValueError as e:
+        raise _InvalidStateError(f"not valid JSON ({e})") from e
+    if not isinstance(data, dict):
+        raise _InvalidStateError("not an object")
+    version = data.get("version")
+    # true and 1.0 are equal to 1 in Python
+    if type(version) is not int or version != STATE_VERSION:
+        raise _InvalidStateError(f"version is not {STATE_VERSION}")
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        raise _InvalidStateError("projects is not an object")
+    return {name: _parse_project_values(name, e) for name, e in projects.items()}
+
+
+def read_window_state(path: str) -> WindowState:
+    """Reads the remembered values. A file that cannot be used gives no values, with the reason."""
+    try:
+        return WindowState(_load_projects(path))
+    except FileNotFoundError:
+        return WindowState({}, "the file does not exist", exists=False)
+    except _InvalidStateError as e:
+        return WindowState({}, str(e))
+    except OSError as e:
+        return WindowState({}, str(e), readable=False)
+
+
+def _projects_to_update(path: str) -> dict[str, ProjectValues]:
+    """Returns the projects to keep when writing: none when the file is missing or its content is wrong.
+
+    Raises OSError when the file cannot be read, so that a file in use does not lose the other projects.
+    """
+    try:
+        return _load_projects(path)
+    except (FileNotFoundError, _InvalidStateError):
+        return {}
+
+
+def _write_projects(path: str, projects: dict[str, ProjectValues]) -> None:
+    """Replaces the state file at once, so that a failure on the way leaves the previous one."""
+    data = {
+        "version": STATE_VERSION,
+        "projects": {
+            name: dataclasses.asdict(values) for name, values in projects.items()
+        },
+    }
+    temporary = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "w", encoding="utf-8", newline="\n") as f:
+            # Non-ASCII characters are escaped: a path may have a character that UTF-8 cannot encode
+            json.dump(data, f, indent=2)
+        _retry_while_in_use(lambda: os.replace(temporary, path), IN_USE_WAIT_SECONDS)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        raise
+
+
+def remember_project(path: str, root: str, values: ProjectValues) -> None:
+    """Writes the values of the project to the state file, keeping the other projects.
+
+    Raises OSError when the file cannot be read or written.
+    """
+    with _exclusive(path):
+        projects = _projects_to_update(path)
+        projects[project_key(root)] = values
+        _write_projects(path, projects)
+
+
+def forget_project(path: str, root: str) -> None:
+    """Removes the values of the project from the state file, if there are any.
+
+    Raises OSError when the file cannot be read or written.
+    """
+    with _exclusive(path):
+        projects = _projects_to_update(path)
+        if projects.pop(project_key(root), None) is not None:
+            _write_projects(path, projects)
 
 
 # ---------------------------------------------------------------------------

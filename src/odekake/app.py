@@ -10,12 +10,13 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from tkinter import filedialog, messagebox, ttk
 
 from odekake import BuildError, cli, form, gui, log, settings
 
 TITLE = "odekake-winpython"
+RESTORED_TEXT = "Using the values from the last build of this project."
 CLOSE_QUESTION = (
     "A build is running. Closing the window cancels the build and leaves the work folder. "
     "Close anyway?"
@@ -28,6 +29,8 @@ COLORS = {
     "cyan": "#00838f",
     "gray": "#757575",
 }
+# Where the window remembers the values of the last build of each project (see form.WindowState)
+STATE_PATH = os.path.join(cli.BUILD_DIR, "window-state.json")
 POLL_MS = 100
 # Longest wait for a cancelled build before closing: a stage that cannot be stopped must not keep the window open.
 # It leaves log time to stop the running command in another way when taskkill does not respond.
@@ -38,10 +41,12 @@ ExecuteFunction = Callable[
 ]
 
 
-def run(args: argparse.Namespace, cfg: settings.Settings) -> None:
+def run(
+    args: argparse.Namespace, given: Collection[str], cfg: settings.Settings
+) -> None:
     """Opens the window with the arguments and settings as initial values, and returns when it is closed."""
     root = tk.Tk()
-    window = BuildWindow(root, args, cfg)
+    window = BuildWindow(root, args, given, cfg, STATE_PATH)
     root.report_callback_exception = window.report_callback_exception
     root.mainloop()
 
@@ -60,6 +65,11 @@ class BuildWindow:
         The window to fill (the main window, or a Toplevel in tests).
     args, cfg
         The parsed arguments and the effective settings (see form.initial_values).
+    given
+        The keys of the settings given as arguments. For the first project, they take priority over
+        the remembered values.
+    state_path
+        The file with the remembered values (STATE_PATH; a temporary file in tests).
     execute
         Runs a build (cli.execute; replaced in tests).
     on_close_during_build
@@ -70,7 +80,9 @@ class BuildWindow:
         self,
         root: tk.Tk | tk.Toplevel,
         args: argparse.Namespace,
+        given: Collection[str],
         cfg: settings.Settings,
+        state_path: str,
         execute: ExecuteFunction = cli.execute,
         on_close_during_build: Callable[[], None] = exit_process,
     ):
@@ -82,8 +94,16 @@ class BuildWindow:
         self.python_setting = cfg["python_version"]
         initial = form.initial_values(args, cfg)
         self.startup_warnings = initial.warnings
-        self.selected_groups = set(initial.groups)
-        self.selected_extras = set(initial.extras)
+        self.initial_project_values = form.initial_project_values(initial)
+        self.given = given
+        self.state_path = state_path
+        # The last project folder that was read (form.project_key), and what its remembered values gave
+        self.project_key: str | None = None
+        self.restored = False
+        self.state_readable = True
+        self.state_warnings: tuple[str, ...] = ()
+        self.selected_groups: set[str] = set()
+        self.selected_extras: set[str] = set()
         self.summary = form.ProjectSummary()
         self.summary_key: tuple[str, str, str] | None = None
         self.building = False
@@ -100,7 +120,7 @@ class BuildWindow:
             "extras": {},
         }
 
-        self._create_variables(initial.values)
+        self._create_variables()
         root.title(TITLE)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(6, weight=1)
@@ -114,28 +134,33 @@ class BuildWindow:
         self._build_result_section()
         root.protocol("WM_DELETE_WINDOW", self.close)
 
+        self._show_values(
+            form.apply_project_values(initial.values, self.initial_project_values)
+        )
+        self._update_command_on_changes()
         self.refresh_project(force=True)
-        self._update_remote_state()
 
     # -----------------------------------------------------------------------
     # Variables and layout
     # -----------------------------------------------------------------------
 
-    def _create_variables(self, values: form.FormValues) -> None:
-        self.project_var = tk.StringVar(value=values.project_root)
-        self.source_var = tk.StringVar(value=values.source)
-        self.remote_ref_var = tk.StringVar(value=values.remote_ref)
-        self.installer_var = tk.StringVar(value=values.installer)
-        self.output_var = tk.StringVar(value=values.output_dir)
-        self.archive_var = tk.StringVar(value=values.winpython_archive_format)
-        self.prune_var = tk.BooleanVar(value=values.prune_winpython)
-        self.scan_var = tk.BooleanVar(value=values.virus_scan)
-        self.python_var = tk.StringVar(value=values.python_version or form.AUTO)
-        self.import_var = tk.StringVar(value=values.import_name)
-        self.export_ignored_var = tk.BooleanVar(value=values.include_export_ignored)
+    def _create_variables(self) -> None:
+        self.project_var = tk.StringVar()
+        self.source_var = tk.StringVar()
+        self.remote_ref_var = tk.StringVar()
+        self.installer_var = tk.StringVar()
+        self.output_var = tk.StringVar()
+        self.archive_var = tk.StringVar()
+        self.prune_var = tk.BooleanVar()
+        self.scan_var = tk.BooleanVar()
+        self.python_var = tk.StringVar()
+        self.import_var = tk.StringVar()
+        self.export_ignored_var = tk.BooleanVar()
         self.command_var = tk.StringVar()
-        self.initial_exclude = "\n".join(values.exclude)
+
+    def _update_command_on_changes(self) -> None:
         for variable in (
+            self.source_var,
             self.remote_ref_var,
             self.installer_var,
             self.output_var,
@@ -148,7 +173,6 @@ class BuildWindow:
             self.project_var,
         ):
             variable.trace_add("write", lambda *_: self.update_command())
-        self.source_var.trace_add("write", lambda *_: self._on_source_changed())
 
     def _section(self, text: str, row: int) -> tk.LabelFrame:
         frame = tk.LabelFrame(self.root, text=text, padx=6, pady=4)
@@ -177,6 +201,16 @@ class BuildWindow:
             frame, anchor="w", justify="left", fg=COLORS["yellow"], wraplength=640
         )
         self.warning_label.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.restored_frame = tk.Frame(frame)
+        self.restored_frame.grid(row=3, column=0, columnspan=3, sticky="w")
+        tk.Label(self.restored_frame, text=RESTORED_TEXT).pack(side="left")
+        self.reset_button = tk.Button(
+            self.restored_frame,
+            text="Reset to settings",
+            command=self.reset_to_settings,
+        )
+        self.reset_button.pack(side="left", padx=6)
+        self._input(self.reset_button)
 
     def _build_source_section(self) -> None:
         frame = self._section("Source", 1)
@@ -184,7 +218,11 @@ class BuildWindow:
             (("worktree", "Working tree"), ("remote", "Remote branch"))
         ):
             button = tk.Radiobutton(
-                frame, text=text, value=value, variable=self.source_var
+                frame,
+                text=text,
+                value=value,
+                variable=self.source_var,
+                command=self._on_source_changed,
             )
             button.grid(row=0, column=column, sticky="w")
             self._input(button)
@@ -275,10 +313,7 @@ class BuildWindow:
             row=2, column=0, sticky="nw"
         )
         self.exclude_text = tk.Text(frame, height=3, width=40)
-        self.exclude_text.insert("1.0", self.initial_exclude)
         self.exclude_text.grid(row=2, column=1, sticky="ew")
-        # Tk sends <<Modified>> only when the flag changes, so clear what the insert above set
-        self.exclude_text.edit_modified(False)
         self.exclude_text.bind("<<Modified>>", lambda _e: self._on_exclude_modified())
         self._input(self.exclude_text)
         self.exclude_warning_label = tk.Label(
@@ -387,6 +422,31 @@ class BuildWindow:
             python_version=None if python == form.AUTO else python,
         )
 
+    def _show_values(self, values: form.FormValues) -> None:
+        """Puts the values in the form. The groups and extras are shown when the project is read."""
+        self.project_var.set(values.project_root)
+        self.source_var.set(values.source)
+        self.remote_ref_var.set(values.remote_ref)
+        self.installer_var.set(values.installer)
+        self.output_var.set(values.output_dir)
+        self.archive_var.set(values.winpython_archive_format)
+        self.prune_var.set(values.prune_winpython)
+        self.scan_var.set(values.virus_scan)
+        self.python_var.set(values.python_version or form.AUTO)
+        self.import_var.set(values.import_name)
+        self.export_ignored_var.set(values.include_export_ignored)
+        self.exclude_text.delete("1.0", "end")
+        self.exclude_text.insert("1.0", "\n".join(values.exclude))
+        # Tk sends <<Modified>> only when the flag changes, so clear what the lines above set
+        self.exclude_text.edit_modified(False)
+        self.selected_groups = set(values.groups)
+        self.selected_extras = set(values.extras)
+        self._update_remote_state()
+
+    def _show_project_values(self, applied: form.ProjectValues) -> None:
+        """Puts the values of a project in the form, and keeps the values that do not belong to a project."""
+        self._show_values(form.apply_project_values(self.form_values(), applied))
+
     def update_command(self) -> None:
         """Shows the command and the warnings for the current form, and enables Build when it can run."""
         values = self.form_values()
@@ -404,12 +464,13 @@ class BuildWindow:
         """
         if self.building:
             return
+        entered = self._enter_project(self.project_var.get().strip())
         key = (
             self.project_var.get().strip(),
             self.source_var.get(),
             self.remote_ref_var.get().strip(),
         )
-        if key == self.summary_key and not force:
+        if key == self.summary_key and not (force or entered):
             return
         self.summary_key = key
         root, source, remote_ref = key
@@ -418,12 +479,112 @@ class BuildWindow:
         )
         self.remote_combo.configure(values=form.list_remote_branches(root))
         self.summary_label.configure(text=self.summary.description)
-        warnings = [*self.startup_warnings, *self.summary.warnings]
-        self.warning_label.configure(text="\n".join(warnings))
+        self._show_project_notes()
         python = self.summary.python or "cannot be decided"
         self.auto_label.configure(text=f"{form.AUTO}: {python}")
         self._show_choices()
         self.update_command()
+
+    def _enter_project(self, root: str) -> bool:
+        """Puts the values of the project in the form when the folder is another project than the last one read.
+
+        They are the remembered values, or the initial values when there are none, so that the values of
+        one project do not get into another. Before the first project, the user may have filled in the
+        form already, which stays unless there are remembered values. A folder that does not exist (such
+        as a path being typed) changes nothing.
+
+        Returns
+        -------
+        bool
+            Whether another project was entered.
+        """
+        if not os.path.isdir(root):
+            return False
+        key = form.project_key(root)
+        if key == self.project_key:
+            return False
+        is_first = self.project_key is None
+        self.project_key = key
+        state = form.read_window_state(self.state_path)
+        self.state_readable = state.readable
+        self.state_warnings = (state.warning,) if state.warning else ()
+        remembered = state.projects.get(key)
+        self.restored = remembered is not None
+        if remembered is not None:
+            values, warnings = form.values_to_restore(
+                remembered, self.initial_project_values, self.given if is_first else ()
+            )
+            self.state_warnings += warnings
+            self._show_project_values(values)
+        elif not is_first:
+            self._show_project_values(self.initial_project_values)
+        return True
+
+    def _is_current_project(self) -> bool:
+        """Whether the folder field still names the last project folder that was read."""
+        root = self.project_var.get().strip()
+        return bool(root) and form.project_key(root) == self.project_key
+
+    def _show_project_notes(self) -> None:
+        """Shows the warnings about the project, and whether its values are those of its last build."""
+        warnings = (
+            *self.startup_warnings,
+            *self.state_warnings,
+            *self.summary.warnings,
+        )
+        self.warning_label.configure(text="\n".join(warnings))
+        if self.restored and self._is_current_project():
+            self.restored_frame.grid()
+        else:
+            self.restored_frame.grid_remove()
+
+    def reset_to_settings(self) -> None:
+        """Puts the initial values of the project in the form, and forgets those of its last build."""
+        if self.building or self.project_key is None:
+            return
+        if not self._is_current_project():
+            # The folder field was edited but not read yet: clicking a button does not take the focus from it.
+            # The values in the state file are those of the previous project, which must stay.
+            self.refresh_project()
+            return
+        try:
+            form.forget_project(self.state_path, self.project_key)
+        except OSError as e:
+            self._append_log(
+                f"Could not forget the values for this project: {e}", "yellow"
+            )
+        self.restored = False
+        self.state_warnings = ()
+        self._show_project_values(self.initial_project_values)
+        self.refresh_project(force=True)
+
+    def _remember_project(self, values: form.FormValues) -> None:
+        """Remembers the values of the build that starts. A failure is logged and does not stop the build.
+
+        Does nothing for a folder that does not exist: its build fails, and the form does not have its values.
+        Does not replace values that could not be read when the project was opened: the user has not seen them.
+        """
+        if not os.path.isdir(values.project_root):
+            return
+        if not self.state_readable:
+            self._append_log(
+                "Could not remember the values for this project: "
+                "those of its last build could not be read, and are kept",
+                "yellow",
+            )
+            return
+        try:
+            form.remember_project(
+                self.state_path, values.project_root, form.project_values(values)
+            )
+        except OSError as e:
+            self._append_log(
+                f"Could not remember the values for this project: {e}", "yellow"
+            )
+            return
+        # The file was written again, so what was wrong with it no longer holds
+        self.state_warnings = ()
+        self._show_project_notes()
 
     def _show_choices(self) -> None:
         choices = self.summary.choices
@@ -532,13 +693,17 @@ class BuildWindow:
     # -----------------------------------------------------------------------
 
     def start_build(self) -> None:
-        """Starts a build of the current form in a worker thread."""
+        """Starts a build of the current form in a worker thread, and remembers its values."""
+        # An edited folder field may not have been read yet: clicking Build does not take the focus from it.
+        # The values of the previous project must not be remembered as those of this one.
+        self.refresh_project()
         values = self.form_values()
         if self.building or not values.project_root:
             return
         args, given = form.build_input(values, self.config_path)
         self._set_text(self.log_text, "")
         self._show_result("", None)
+        self._remember_project(values)
         self.building = True
         self._set_inputs_enabled(False)
         log.reset_cancel()

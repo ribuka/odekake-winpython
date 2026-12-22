@@ -28,7 +28,7 @@ def popups(monkeypatch):
 def entry(tmp_path, monkeypatch, popups):
     """Replaces the build and the window, and keeps the log in a temporary folder.
 
-    Returns the list of calls: ("build", args, cfg) or ("window", args, cfg).
+    Returns the list of calls: ("build", args, given, cfg) or ("window", args, given, cfg).
     """
     calls: list[tuple] = []
     monkeypatch.setattr(log, "_path", None)
@@ -37,12 +37,15 @@ def entry(tmp_path, monkeypatch, popups):
     monkeypatch.setattr(
         cli,
         "execute",
-        lambda args, given, cfg=None: (calls.append(("build", args, cfg)), (0, None))[
-            1
-        ],
+        lambda args, given, cfg=None: (
+            calls.append(("build", args, given, cfg)),
+            (0, None),
+        )[1],
     )
     monkeypatch.setattr(
-        cli, "open_window", lambda args, cfg: calls.append(("window", args, cfg))
+        cli,
+        "open_window",
+        lambda args, given, cfg: calls.append(("window", args, given, cfg)),
     )
     yield calls
     logger.remove()
@@ -77,7 +80,9 @@ def test_chooses_the_build_or_the_window(startup_ui, argv, expected, entry, tmp_
     """Without --project-root the build shows the folder dialog; --project-root alone never opens the window."""
     config = settings_file(tmp_path, f'startup_ui = "{startup_ui}"\n')
     assert cli.main([*argv, "--config-path", config]) == 0
-    assert [(kind, args.project_root) for kind, args, _cfg in entry] == [expected]
+    assert [(kind, args.project_root) for kind, args, _given, _cfg in entry] == [
+        expected
+    ]
 
 
 def test_the_window_starts_with_the_arguments(entry, tmp_path):
@@ -95,17 +100,18 @@ def test_the_window_starts_with_the_arguments(entry, tmp_path):
             config,
         ]
     )
-    [(kind, args, cfg)] = entry
+    [(kind, args, given, cfg)] = entry
     assert kind == "window"
     assert args.project_root == "D:\\p"
     assert args.python_version == "3.12"
+    assert given == {"groups": ["gui"], "python_version": "3.12"}
     assert cfg["groups"] == ["gui"]
 
 
 def test_the_folder_dialog_build_reuses_the_settings_already_read(entry, tmp_path):
     config = settings_file(tmp_path, 'groups = ["docs"]\n')
     cli.main(["--config-path", config])
-    [(_kind, _args, cfg)] = entry
+    [(_kind, _args, _given, cfg)] = entry
     assert cfg is not None
     assert cfg["groups"] == ["docs"]
 
@@ -137,7 +143,7 @@ class TestStartupFailures:
     def test_shows_a_window_that_cannot_open_in_a_popup(
         self, entry, popups, monkeypatch, tmp_path
     ):
-        def fail(args, cfg):
+        def fail(args, given, cfg):
             raise BuildError("no window")
 
         monkeypatch.setattr(cli, "open_window", fail)
@@ -161,14 +167,14 @@ def test_open_window_explains_that_tkinter_is_missing(monkeypatch):
     args, given = cli.parse_arguments([])
     cfg = cli.load_settings(args, given)
     with pytest.raises(BuildError, match="tkinter is not available in this Python"):
-        cli.open_window(args, cfg)
+        cli.open_window(args, given, cfg)
 
 
 def test_open_window_reports_that_tk_cannot_start(monkeypatch):
     tkinter = pytest.importorskip("tkinter")
     from odekake import app
 
-    def fail(args, cfg):
+    def fail(args, given, cfg):
         raise tkinter.TclError("Can't find a usable init.tcl")
 
     monkeypatch.setattr(app, "run", fail)
@@ -176,7 +182,7 @@ def test_open_window_reports_that_tk_cannot_start(monkeypatch):
     with pytest.raises(
         BuildError, match="Cannot open the window: Can't find a usable init.tcl"
     ):
-        cli.open_window(args, cli.load_settings(args, given))
+        cli.open_window(args, given, cli.load_settings(args, given))
 
 
 class TestExecute:
