@@ -9,7 +9,6 @@ import os
 import queue
 import subprocess
 import threading
-import time
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import filedialog, messagebox, ttk
@@ -661,10 +660,9 @@ class BuildWindow:
             self.root.destroy()
             return
         if messagebox.askokcancel(TITLE, CLOSE_QUESTION, parent=self.root):
-            deadline = time.monotonic() + CLOSE_WAIT_SECONDS
             self.cancel_build()
             if self.worker is not None:
-                self.worker.join(max(0.0, deadline - time.monotonic()))
+                self.worker.join(CLOSE_WAIT_SECONDS)
             self.on_close_during_build()
 
     def report_callback_exception(

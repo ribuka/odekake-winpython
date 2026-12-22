@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -117,6 +118,15 @@ def is_running(pid: int) -> bool:
     return True
 
 
+def wait_for_line(path: Path) -> None:
+    """Waits until the file has a full line, for 30 seconds at most."""
+    deadline = time.monotonic() + 30
+    while not (path.exists() and path.read_text().endswith("\n")):
+        if time.monotonic() > deadline:
+            return
+        time.sleep(0.01)
+
+
 class TestCancel:
     @pytest.fixture
     def cancel_when_written(self):
@@ -124,11 +134,7 @@ class TestCancel:
         threads: list[threading.Thread] = []
 
         def cancel(path: Path) -> None:
-            deadline = time.monotonic() + 30
-            while not (path.exists() and path.read_text().endswith("\n")):
-                if time.monotonic() > deadline:
-                    break
-                time.sleep(0.01)
+            wait_for_line(path)
             log.request_cancel()
 
         def start(path: Path) -> None:
@@ -174,6 +180,83 @@ class TestCancel:
         deadline = time.monotonic() + 10
         while is_running(pid):
             assert time.monotonic() < deadline, "the descendant is still running"
+
+    @pytest.fixture
+    def fake_taskkill(self, monkeypatch):
+        """Returns a function that replaces taskkill; other commands still run."""
+        real_run = subprocess.run
+
+        def replace(taskkill: Callable[[], subprocess.CompletedProcess]) -> None:
+            def run(command, **kwargs):
+                if command[0] == "taskkill":
+                    return taskkill()
+                return real_run(command, **kwargs)
+
+            monkeypatch.setattr(log.subprocess, "run", run)
+
+        return replace
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
+    def test_stops_the_command_itself_when_taskkill_fails(
+        self, cancel_when_written, fake_taskkill, tmp_path, logs
+    ):
+        """The command is still running after taskkill failed; the reason is logged."""
+        fake_taskkill(
+            lambda: subprocess.CompletedProcess([], 1, "", "ERROR: Access is denied.")
+        )
+        pid_file = tmp_path / "pid.txt"
+        code = (
+            "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); "
+            "time.sleep(60)"
+        )
+        cancel_when_written(pid_file)
+        with pytest.raises(BuildCancelled):
+            log.run(
+                os.path.join(sys.base_prefix, "python.exe"), ["-c", code, str(pid_file)]
+            )
+        pid = int(pid_file.read_text())
+        assert not is_running(pid)
+        assert logs[1:] == [
+            (
+                f"taskkill failed, so only the command itself is stopped (PID {pid}): "
+                "ERROR: Access is denied."
+            )
+        ]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
+    def test_a_request_does_not_wait_for_taskkill(self, fake_taskkill, tmp_path):
+        """The window makes the request in the thread that draws it."""
+        entered, release = threading.Event(), threading.Event()
+        finished: list[bool] = []
+
+        def taskkill():
+            entered.set()
+            finished.append(release.wait(timeout=30))
+            return subprocess.CompletedProcess([], 1, "", "slow")
+
+        fake_taskkill(taskkill)
+        requested_while_running: list[bool] = []
+
+        def request() -> None:
+            wait_for_line(started)
+            log.request_cancel()
+            entered.wait(timeout=30)
+            requested_while_running.append(finished == [])
+            release.set()
+
+        started = tmp_path / "started.txt"
+        code = (
+            "import sys, time; print('started', file=open(sys.argv[1], 'w'), flush=True); "
+            "time.sleep(60)"
+        )
+        thread = threading.Thread(target=request)
+        thread.start()
+        with pytest.raises(BuildCancelled):
+            log.run(
+                os.path.join(sys.base_prefix, "python.exe"), ["-c", code, str(started)]
+            )
+        thread.join()
+        assert requested_while_running == [True]
 
     def test_stops_a_command_that_is_still_reading_its_input(
         self, cancel_when_written, tmp_path

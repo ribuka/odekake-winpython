@@ -25,9 +25,13 @@ def get_sha256(path: str) -> str:
 def _download(url: str, path: str) -> None:
     """Saves the URL to path. Raises BuildCancelled between chunks when cancel is requested."""
     with urllib.request.urlopen(url) as response, open(path, "wb") as f:
-        while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
-            f.write(chunk)
+        while True:
+            chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+            # Before looking for the end: the read that finds it can wait for the network too
             log.check_cancelled()
+            if not chunk:
+                return
+            f.write(chunk)
 
 
 def get_winpython_archive(entry: dict, build_dir: str) -> str:

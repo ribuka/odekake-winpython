@@ -1,4 +1,5 @@
 import os
+import threading
 
 import pytest
 
@@ -19,6 +20,9 @@ def logs(monkeypatch):
 def no_cancel_request():
     """Withdraws a cancel request the test made: it is shared by the process and would stop later tests' commands."""
     yield
+    for thread in threading.enumerate():
+        if thread.name == log.STOP_THREAD_NAME:
+            thread.join()
     log.reset_cancel()
 
 

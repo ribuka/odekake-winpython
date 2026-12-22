@@ -52,9 +52,16 @@ def test_downloads_all_the_chunks(download, tmp_path, chunk):
     assert os.listdir(tmp_path / "downloads") == ["WinPython.zip"]
 
 
-def test_cancel_stops_the_download_and_removes_the_partial_file(download, tmp_path):
-    response = FakeResponse(cancel_at_read=2)
+@pytest.mark.parametrize(
+    ("cancel_at_read", "chunk"),
+    [(2, 3), (3, 5)],
+    ids=["between chunks", "in the read that finds the end"],
+)
+def test_cancel_stops_the_download_and_removes_the_partial_file(
+    download, tmp_path, cancel_at_read, chunk
+):
+    response = FakeResponse(cancel_at_read)
     with pytest.raises(BuildCancelled):
-        download(response, 3)
-    assert response.reads == 2
+        download(response, chunk)
+    assert response.reads == cancel_at_read
     assert os.listdir(tmp_path / "downloads") == []

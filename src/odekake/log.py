@@ -26,7 +26,9 @@ _buffer: list[str] = []
 _buffer_sink_id: int | None = None
 _path: str | None = None
 
-# Longest wait for taskkill, so that a stuck one does not keep the window from closing
+# Name of the thread that stops the running commands after request_cancel
+STOP_THREAD_NAME = "stop-commands"
+# Longest wait for taskkill before stopping only the command itself
 _STOP_TIMEOUT_SECONDS = 10
 _cancel_requested = threading.Event()
 # Held while starting a command, so that a cancel request either prevents the start or sees the process
@@ -109,13 +111,13 @@ def open_log_file(name: str | None, log_dir: str, timestamp: str) -> None:
 def request_cancel() -> None:
     """Cancels the running build: stops the running commands with their descendants (see run).
 
-    The request stays until reset_cancel. It can be called from any thread.
+    The request stays until reset_cancel. It can be called from any thread, and returns without waiting
+    for the commands to end, so that the window stays responsive.
     """
     _cancel_requested.set()
-    with _processes_lock:
-        running = list(_processes)
-    for process in running:
-        _stop_process_tree(process)
+    threading.Thread(
+        target=_stop_running_processes, name=STOP_THREAD_NAME, daemon=True
+    ).start()
 
 
 def reset_cancel() -> None:
@@ -129,22 +131,56 @@ def check_cancelled() -> None:
         raise BuildCancelled
 
 
+def _stop_running_processes() -> None:
+    with _processes_lock:
+        # After reset_cancel, the processes are those of the next build
+        running = list(_processes) if _cancel_requested.is_set() else []
+    for process in running:
+        try:
+            _stop_process_tree(process)
+        except OSError as e:
+            write_log(
+                f"Cannot stop the running command (PID {process.pid}): {e}", color="red"
+            )
+
+
 def _stop_process_tree(process: subprocess.Popen[str]) -> None:
     if sys.platform != "win32":
         process.kill()
         return
     # Popen.kill would leave the processes the command started, such as those of uv
+    failure = _run_taskkill(process.pid)
+    if failure is None:
+        return
     try:
-        subprocess.run(
-            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+        # taskkill also fails when the command has just ended by itself
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        write_log(
+            f"taskkill failed, so only the command itself is stopped (PID {process.pid}): {failure}",
+            color="yellow",
+        )
+        process.kill()
+
+
+def _run_taskkill(pid: int) -> str | None:
+    """Ends the process and its descendants. Returns the reason when taskkill fails, and None otherwise."""
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
+            encoding="oem",
+            errors="replace",
             timeout=_STOP_TIMEOUT_SECONDS,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        process.kill()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return str(e)
+    if result.returncode == 0:
+        return None
+    return result.stderr.strip() or f"exit code {result.returncode}"
 
 
 def _start_process(
