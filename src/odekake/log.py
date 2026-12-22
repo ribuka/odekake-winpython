@@ -30,7 +30,7 @@ _path: str | None = None
 
 # Prefix of the names of the threads that read the output of the commands and stop them
 THREAD_PREFIX = "odekake-command"
-# Longest waits for taskkill, and then for the output to end. Together they must stay below
+# Longest waits for taskkill, and then (also after Ctrl+C) for the output to end. Together they must stay below
 # app.CLOSE_WAIT_SECONDS, or closing the window would end the process before the command is stopped.
 _TASKKILL_TIMEOUT_SECONDS = 5
 _OUTPUT_END_SECONDS = 2
@@ -196,9 +196,8 @@ class _Command:
         for reader in readers:
             reader.join()
         self.stdout = "".join(stdout)
-        if not self.abandoned:
-            for line in "".join(stderr).splitlines():
-                write_log(line)
+        for line in "".join(stderr).splitlines():
+            self._log_line(line)
 
     def _collect(self, stream: IO[str], chunks: list[str]) -> None:
         # Closing the stream makes a process that is left running fail to write instead of waiting forever
@@ -210,10 +209,14 @@ class _Command:
         self._write_input()
         assert self.process.stdout is not None
         while line := self.process.stdout.readline(_READ_CHARS):
-            # The log may already be that of the next build
             if self.abandoned:
                 return
-            write_log(line.rstrip("\r\n"))
+            self._log_line(line.rstrip("\r\n"))
+
+    def _log_line(self, line: str) -> None:
+        # After abandon, the log may already be that of the next build
+        if not self.abandoned:
+            write_log(line)
 
     def _write_input(self) -> None:
         if self.input_text is None:
@@ -319,10 +322,12 @@ def _wait_for(command: _Command) -> None:
         while not command.finished.wait(timeout=_INTERRUPT_POLL_SECONDS):
             pass
     except KeyboardInterrupt:
-        # Same as subprocess: with capture the command is killed, otherwise its output is closed
-        if command.capture:
+        # The command gets Ctrl+C too. Let it end by itself first, and do not leave one that ignores it running.
+        try:
+            command.finished.wait(timeout=_OUTPUT_END_SECONDS)
+        finally:
             command.process.kill()
-        command.abandon()
+            command.abandon()
         raise
     finally:
         with _commands_lock:

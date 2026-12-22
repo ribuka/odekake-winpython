@@ -146,7 +146,7 @@ def stop_if_running(pid: int) -> None:
 
 @pytest.mark.parametrize("capture", [True, False])
 def test_ctrl_c_ends_the_wait_for_a_command_that_ignores_it(capture, tmp_path):
-    """The command keeps running for 60 seconds; KeyboardInterrupt must not wait for it."""
+    """The command would run for 60 seconds; KeyboardInterrupt does not wait for it, and it is not left running."""
     pid_file = tmp_path / "pid.txt"
     code = (
         "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); "
@@ -164,6 +164,8 @@ def test_ctrl_c_ends_the_wait_for_a_command_that_ignores_it(capture, tmp_path):
         with pytest.raises(KeyboardInterrupt):
             log.run(sys.executable, ["-c", code, str(pid_file)], capture=capture)
         assert time.monotonic() - start < 10
+        assert wait_until(lambda: not is_running(int(pid_file.read_text())))
+        assert time.monotonic() - start < 20
     finally:
         thread.join()
         stop_if_running(int(pid_file.read_text()))
@@ -401,6 +403,27 @@ class TestCancel:
             )
         thread.join()
         assert requested_while_running == [True]
+
+    def test_stops_logging_the_captured_stderr_when_the_wait_is_given_up(
+        self, monkeypatch
+    ):
+        """Logging a line takes longer than the wait here; the lines after it would go to the next build's log."""
+        lines: list[str] = []
+
+        def write_log(message="", color=None):
+            lines.append(message)
+            if message == "first":
+                log.request_cancel()
+                stopping = f"{log.THREAD_PREFIX}-stop"
+                wait_until(lambda: stopping not in [t.name for t in command_threads()])
+
+        monkeypatch.setattr(log, "write_log", write_log)
+        code = "import sys; print('first\\nsecond', file=sys.stderr)"
+        with pytest.raises(BuildCancelled):
+            log.run(sys.executable, ["-c", code], capture=True)
+        assert wait_until(lambda: not command_threads())
+        assert "first" in lines
+        assert "second" not in lines
 
     def test_stops_a_command_that_is_still_reading_its_input(
         self, cancel_when_written, tmp_path
