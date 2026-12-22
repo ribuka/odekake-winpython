@@ -38,14 +38,20 @@ ZIP を作る PC の前提、対象プロジェクトの条件、実行のしか
 - 各項目の初期値は、設定ファイル(`config\settings.toml` と `settings.local.toml`)の値です。
 - 起動時にコンソールが一瞬だけ開き、すぐに閉じます。
 - `uvw`(uv に付属)が PATH にないときは、環境変数 `UV_PROJECT_ENVIRONMENT` が未設定で、このリポジトリに `.venv\Scripts\pythonw.exe` があれば、それで開きます。どちらかを満たさなければ、理由を出して止まります。
-- 画面で選んだ値は保存しません。同じ設定を何度も使う場合は、設定ファイルに書くか、Command 欄のコマンドを使います。
+- `Build` を押すと、そのプロジェクトに固有の値を覚え、次に同じプロジェクトを開いたときに戻します。
+  - 覚える値: Groups、Extras、Exclude、Import name、Python の版、Source とリモートのブランチ
+  - 覚えない値: Installer、Output の各項目、export-ignore の扱い。毎回、設定ファイルの値で始まります。変えたいときは設定ファイルに書きます。
+  - 値を戻したときは、Project 欄に `Using the values from the last build of this project.` と出ます。隣の `Reset to settings` を押すと、初期値(設定ファイルと、起動時に渡したオプションの値)に戻り、覚えた値も消えます。
+  - 別のプロジェクトに切り替えたとき、そのプロジェクトの覚えた値がなければ、覚える対象の値は初期値に戻ります。前のプロジェクトの値は引き継ぎません。
+  - `--gui` と一緒に渡したオプションは、最初に開くプロジェクトについてだけ、覚えた値より優先します。
+  - 覚えた値は `.build\window-state.json` にあります。`build-offline.bat` でのビルドには影響しません。
 - Command 欄には、同じビルドになる `build-offline.bat` のコマンドが出ます(`Copy` でコピー)。すべての設定を引数で書くので、設定ファイルが違う PC でも同じ結果になります。
   - ただし、Python が `Auto` のときは `--python-version` を書きません。
   - コマンドプロンプト(cmd.exe)向けです。PowerShell では、`.\build-offline.bat` と書く必要があり、引用符の規則も違うので、そのままでは使えないことがあります。
   - `"` か `%` を含む値があると、コマンドが別の値になることがあるので、Command 欄の下に、該当する引数名を黄色で出します。画面からのビルドには影響しません。
 - Groups と Extras:
   - `(default)` は、pyproject の `[tool.uv] default-groups` にあるグループです。目印だけで、チェックが付くのは設定ファイルの `groups` / `extras` にあるものだけです。
-  - 設定ファイルにあってプロジェクトにない名前は、黄色で知らせ、ビルドには渡しません。
+  - 設定ファイルか覚えた値にあって、プロジェクトにない名前は、黄色で知らせ、ビルドには渡しません。
 - Source を `Remote branch` にすると、グループや版は、最後に fetch した `<remote_ref>` の内容から読みます。画面では fetch しません(fetch はビルドの開始時に行います)。
   - その ref を読めないときや、フォルダがリポジトリの最上位でないときは、作業ツリーから読んで、理由を黄色で出します。
 - `Advanced` を開くと、Python の版、Import name、Exclude(1行に1パターン)、export-ignore の扱いを変えられます。
