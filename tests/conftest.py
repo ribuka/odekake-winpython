@@ -1,4 +1,5 @@
 import os
+import subprocess
 import threading
 
 import pytest
@@ -26,8 +27,31 @@ def no_cancel_request():
     log.reset_cancel()
 
 
+@pytest.fixture
+def isolated_git(tmp_path, monkeypatch):
+    """Keeps the user's git settings out (such as a global excludes file) and sets an author for commits."""
+    config = tmp_path / "gitconfig"
+    config.write_text("[core]\n    autocrlf = false\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+
+
 def write_text(path, text: str) -> None:
     """Writes UTF-8 text (no BOM, newlines as they are), creating the parent folders."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(text)
+
+
+def git(root, *args) -> str:
+    """Runs git in the folder root and returns its standard output without surrounding whitespace.
+
+    A failing command raises subprocess.CalledProcessError.
+    """
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()

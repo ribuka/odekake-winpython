@@ -1,12 +1,11 @@
 """Tests for src/odekake/project.py. get_project_files is tested with git repositories created in a temporary folder."""
 
 import os
-import subprocess
 import uuid
 from typing import ClassVar
 
 import pytest
-from conftest import write_text
+from conftest import git, write_text
 
 from odekake import BuildError, log
 from odekake.project import (
@@ -174,22 +173,17 @@ class TestGetPythonMinor:
 
 
 @pytest.fixture
-def new_git_project(tmp_path, monkeypatch):
+def new_git_project(tmp_path, isolated_git):
     """Returns a function that creates a git repository in a temporary folder and returns its path.
 
     tracked are files to git add, untracked are files only placed in the folder (paths separated by /).
     Each file contains its own path. With gitignore, a .gitignore with that content is created and added.
     """
-    # Keep the user's git config (such as a global excludes file) from affecting the tests
-    empty_config = tmp_path / "empty.gitconfig"
-    write_text(empty_config, "")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_config))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
     def create(tracked, untracked=(), gitignore=None):
         root = tmp_path / str(uuid.uuid4())
         root.mkdir()
-        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        git(root, "init", "-q")
         tracked = list(tracked)
         for rel in [*tracked, *untracked]:
             write_text(root / rel, rel)
@@ -197,19 +191,7 @@ def new_git_project(tmp_path, monkeypatch):
             write_text(root / ".gitignore", gitignore)
             tracked.append(".gitignore")
         if tracked:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(root),
-                    "-c",
-                    "core.quotepath=off",
-                    "add",
-                    "--",
-                    *tracked,
-                ],
-                check=True,
-            )
+            git(root, "-c", "core.quotepath=off", "add", "--", *tracked)
         return str(root)
 
     return create

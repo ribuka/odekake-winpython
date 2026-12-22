@@ -1,11 +1,11 @@
 """Exercises remote sources using local repositories without network access."""
 
-import subprocess
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from conftest import git
 
 from odekake import BuildError, cli, log
 from odekake.project import get_project_files
@@ -16,22 +16,8 @@ from odekake.source import (
 )
 
 
-def git(root, *args):
-    return subprocess.run(
-        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
-
-
 @pytest.fixture
-def repository(tmp_path, monkeypatch):
-    config = tmp_path / "gitconfig"
-    config.write_text("[core]\n    autocrlf = false\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+def repository(tmp_path, isolated_git):
     root = tmp_path / "project"
     root.mkdir()
     git(root, "init", "-b", "main")
@@ -46,11 +32,7 @@ def repository(tmp_path, monkeypatch):
     git(root, "add", ".")
     git(root, "commit", "-m", "Initial")
     bare = tmp_path / "remote.git"
-    subprocess.run(
-        ["git", "clone", "--bare", str(root), str(bare)],
-        check=True,
-        capture_output=True,
-    )
+    git(tmp_path, "clone", "--bare", str(root), str(bare))
     git(root, "remote", "add", "origin", str(bare))
     return root, bare
 
@@ -60,9 +42,7 @@ def test_remote_ahead_excludes_worktree_changes_and_preserves_attributes(
 ):
     root, bare = repository
     upstream = tmp_path / "upstream"
-    subprocess.run(
-        ["git", "clone", str(bare), str(upstream)], check=True, capture_output=True
-    )
+    git(tmp_path, "clone", str(bare), str(upstream))
     (upstream / "code.py").write_text("remote\n", encoding="utf-8")
     git(upstream, "commit", "-am", "Advance")
     git(upstream, "push", "origin", "main")

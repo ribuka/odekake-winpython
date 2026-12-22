@@ -9,7 +9,7 @@ import sys
 import threading
 
 import pytest
-from conftest import write_text
+from conftest import git, write_text
 
 from odekake import cli, form
 from odekake.project import DependencyChoices
@@ -31,27 +31,8 @@ default-groups = ["dev"]
 """
 
 
-def git(root, *args):
-    return subprocess.run(
-        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
-
-
 @pytest.fixture
-def git_env(tmp_path, monkeypatch):
-    """Keeps the user's git settings out and sets an author for commits."""
-    config = tmp_path / "gitconfig"
-    config.write_text("[core]\n    autocrlf = false\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
-
-
-@pytest.fixture
-def fetched_project(tmp_path, git_env):
+def fetched_project(tmp_path, isolated_git):
     """A project whose origin/main (as fetched) has the group 'remote-only' and version 2.0,
     while the working tree has the groups dev and gui and version 1.0."""
     upstream = tmp_path / "upstream"
@@ -67,9 +48,7 @@ def fetched_project(tmp_path, git_env):
     git(upstream, "add", ".")
     git(upstream, "commit", "-m", "Remote")
     root = tmp_path / "project"
-    subprocess.run(
-        ["git", "clone", str(upstream), str(root)], check=True, capture_output=True
-    )
+    git(tmp_path, "clone", str(upstream), str(root))
     write_text(root / "pyproject.toml", PYPROJECT)
     write_text(root / "VERSION", "1.0\n")
     write_text(root / ".python-version", "3.13\n")
@@ -299,7 +278,9 @@ class TestListRemoteBranches:
             "origin/main",
         ]
 
-    def test_is_empty_outside_a_git_repository(self, tmp_path, git_env, monkeypatch):
+    def test_is_empty_outside_a_git_repository(
+        self, tmp_path, isolated_git, monkeypatch
+    ):
         # Keep git from finding a repository above the temporary folder
         monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
         folder = tmp_path / "plain"
