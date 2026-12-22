@@ -4,7 +4,7 @@ import os
 import zipfile
 from typing import NamedTuple
 
-from odekake import BuildError, log, remove_tree
+from odekake import BuildCancelled, BuildError, log, remove_tree
 
 
 class ZipEntry(NamedTuple):
@@ -105,6 +105,8 @@ def assert_seven_zip_writable(tar: str, work_dir: str) -> None:
             f.write("probe")
         try:
             new_seven_zip_from_directory(probe_7z, probe_dir, tar)
+        except BuildCancelled:
+            raise
         except BuildError as e:
             raise BuildError(
                 f"tar.exe on this PC cannot create 7z. Set winpython_archive_format to zip.\n{e}"

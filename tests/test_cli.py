@@ -11,7 +11,7 @@ from conftest import write_text
 from loguru import logger
 
 import odekake
-from odekake import BuildError, cli, log
+from odekake import BuildCancelled, BuildError, cli, log
 
 
 @pytest.fixture
@@ -216,3 +216,83 @@ class TestExecute:
         assert build.error_message == "broken"
         assert os.environ["PYTHONPATH"] == "D:\\elsewhere"
         logger.remove()
+
+    def test_reports_a_cancelled_build_apart_from_a_failure(
+        self, environment, monkeypatch, tmp_path, logs
+    ):
+        """The log says that the user cancelled and where the work folder is, without a traceback."""
+
+        def cancel(self):
+            raise BuildCancelled
+
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.setattr(cli.Build, "run", cancel)
+        monkeypatch.setattr(cli, "LOG_DIR", str(tmp_path / "logs"))
+        monkeypatch.setattr(cli, "WORK_DIR", str(work))
+        args, given = cli.parse_arguments(["--no-popup"])
+        code, build = cli.execute(args, given)
+        logger.remove()
+        assert code == 1
+        assert build.cancelled_by_user is True
+        assert build.cancelled is False
+        assert logs == [
+            "",
+            "Cancelled by the user.",
+            f"The work folder is kept for investigation: {work}",
+            f"Log: {log.log_path()}",
+        ]
+
+
+class TestCancel:
+    @pytest.fixture
+    def stages(self, monkeypatch):
+        """Replaces the first stages of the build and returns the list of those that ran."""
+        ran: list[str] = []
+        load_settings = cli.load_settings
+
+        def load(args, given):
+            ran.append("load_settings")
+            return load_settings(args, given)
+
+        monkeypatch.setattr(cli, "load_settings", load)
+        monkeypatch.setattr(
+            cli, "check_target_folder", lambda root: ran.append("check_target_folder")
+        )
+        monkeypatch.setattr(
+            cli, "prepare_source", lambda root, cfg: ran.append("prepare_source")
+        )
+        return ran
+
+    @pytest.fixture
+    def build(self, tmp_path):
+        config = settings_file(tmp_path, "")
+        return cli.Build(
+            *cli.parse_arguments(
+                ["--project-root", str(tmp_path), "--config-path", config]
+            )
+        )
+
+    def test_a_request_before_the_build_runs_no_stage(self, stages, build):
+        log.request_cancel()
+        with pytest.raises(BuildCancelled):
+            build.run()
+        assert stages == []
+
+    def test_a_request_during_a_stage_stops_before_the_next_one(
+        self, stages, build, monkeypatch
+    ):
+        monkeypatch.setattr(
+            cli, "check_target_folder", lambda root: log.request_cancel()
+        )
+        with pytest.raises(BuildCancelled):
+            build.run()
+        assert stages == ["load_settings"]
+
+    def test_cancelling_the_repository_check_is_not_reported_as_no_repository(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(cli.shutil, "which", lambda tool: tool)
+        log.request_cancel()
+        with pytest.raises(BuildCancelled):
+            cli.check_target_folder(str(tmp_path))

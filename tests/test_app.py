@@ -12,7 +12,7 @@ import pytest
 from conftest import write_text
 from loguru import logger
 
-from odekake import cli, log
+from odekake import BuildCancelled, cli, log
 
 if sys.platform != "win32":
     pytest.skip("needs tkinter with a display (Windows)", allow_module_level=True)
@@ -42,18 +42,33 @@ default-groups = ["dev"]
 
 
 class FakeExecute:
-    """Stands in for cli.execute: logs a line, waits until released, and returns the given exit code."""
+    """Stands in for cli.execute: logs a line, waits until released, and returns the given exit code.
+
+    A cancel request ends it as cancelled, unless ignores_cancel is set (a stage that cannot be stopped).
+    """
 
     def __init__(self):
         self.release = threading.Event()
         self.calls: list[tuple] = []
         self.code = 0
+        self.ignores_cancel = False
+
+    def _wait(self) -> None:
+        deadline = time.monotonic() + 30
+        while not self.release.wait(timeout=0.01) and time.monotonic() < deadline:
+            if not self.ignores_cancel:
+                log.check_cancelled()
 
     def __call__(self, args, given):
         self.calls.append((args, given))
         real_write_log("building", color="cyan")
-        self.release.wait(timeout=30)
         build = cli.Build(args, given)
+        try:
+            self._wait()
+        except BuildCancelled as e:
+            build.cancelled_by_user = True
+            build.error_message = str(e)
+            return 1, build
         if self.code == 0:
             build.zip_path = "D:\\out\\sample.zip"
             build.sha256 = "ABC123"
@@ -89,7 +104,8 @@ def tk_root():
 
 @pytest.fixture
 def closed():
-    """Records the calls that would end the process when the window is closed during a build."""
+    """Records the calls that would end the process when the window is closed during a build:
+    whether the build thread was still running."""
     return []
 
 
@@ -110,7 +126,7 @@ def window(tmp_path, project, fake, monkeypatch, tk_root, closed):
         args,
         cli.load_settings(args, given),
         execute=fake,
-        on_close_during_build=lambda: closed.append(True),
+        on_close_during_build=lambda: closed.append(is_building(window)),
     )
     yield window
     fake.release.set()
@@ -119,6 +135,10 @@ def window(tmp_path, project, fake, monkeypatch, tk_root, closed):
     if root.winfo_exists():
         root.destroy()
     logger.remove()
+
+
+def is_building(window) -> bool:
+    return window.worker is not None and window.worker.is_alive()
 
 
 def wait_until(window, condition, timeout=10.0):
@@ -256,12 +276,76 @@ def test_can_build_again_in_the_same_window(window, fake):
     assert text_of(window.result_text).startswith("Output:")
 
 
+def test_cancel_is_enabled_only_during_a_build(window, fake):
+    assert window.cancel_button.cget("state") == "disabled"
+    window.start_build()
+    assert window.cancel_button.cget("state") == "normal"
+    fake.release.set()
+    wait_until(window, lambda: not window.building)
+    assert window.cancel_button.cget("state") == "disabled"
+
+
+def test_cancel_ends_the_build_as_cancelled(window, monkeypatch):
+    """The result names the log and is not shown in red as a failure is."""
+    window.start_build()
+    monkeypatch.setattr(log, "_path", "D:\\logs\\sample.log")
+    window.cancel_button.invoke()
+    assert window.cancel_button.cget("text") == "Cancelling..."
+    assert window.cancel_button.cget("state") == "disabled"
+    wait_until(window, lambda: not window.building)
+    assert text_of(window.result_text) == "Cancelled.\n\nLog:\nD:\\logs\\sample.log"
+    assert window.result_text.tag_ranges("red") == ()
+    assert window.open_log_button.winfo_manager() == "pack"
+    assert window.cancel_button.cget("text") == "Cancel"
+    assert window.cancel_button.cget("state") == "disabled"
+    assert window.build_button.cget("state") == "normal"
+
+
+def test_can_build_and_read_the_project_after_a_cancelled_build(window, fake, project):
+    """The cancel request must not outlast its build: reading the project runs git commands."""
+    window.start_build()
+    window.cancel_button.invoke()
+    wait_until(window, lambda: not window.building)
+    log.check_cancelled()
+    write_text(project / "VERSION", "2.0\n")
+    window.refresh_project(force=True)
+    assert "2.0" in window.summary_label.cget("text")
+    build_once(window, fake)
+    assert text_of(window.result_text).startswith("Output:")
+
+
+def test_reads_a_project_changed_during_a_build_when_the_build_ends(window, tmp_path):
+    """The folder field can still report an edit after Build is pressed; a cancel request must not reach its git commands."""
+    other = tmp_path / "other"
+    write_text(other / "pyproject.toml", '[project]\nname = "other"\nversion = "3.0"\n')
+    window.start_build()
+    window.project_var.set(str(other))
+    window.cancel_button.invoke()
+    window.refresh_project()
+    assert window.summary_label.cget("text").startswith("sample")
+    wait_until(window, lambda: not window.building)
+    assert window.summary_label.cget("text").startswith("other · 3.0")
+
+
 def test_asks_before_closing_during_a_build(window, closed, monkeypatch):
+    """Closing cancels the build and ends the process only after the build thread has ended."""
     answers = iter([False, True])
     monkeypatch.setattr(app.messagebox, "askokcancel", lambda *a, **k: next(answers))
     window.start_build()
     window.close()
     assert closed == []
+    log.check_cancelled()
+    window.close()
+    assert closed == [False]
+    with pytest.raises(BuildCancelled):
+        log.check_cancelled()
+
+
+def test_closes_even_when_the_build_does_not_stop(window, fake, closed, monkeypatch):
+    monkeypatch.setattr(app.messagebox, "askokcancel", lambda *a, **k: True)
+    monkeypatch.setattr(app, "CLOSE_WAIT_SECONDS", 0.05)
+    fake.ignores_cancel = True
+    window.start_build()
     window.close()
     assert closed == [True]
 

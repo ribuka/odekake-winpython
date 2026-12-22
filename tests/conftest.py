@@ -1,4 +1,5 @@
 import os
+import threading
 
 import pytest
 
@@ -13,6 +14,16 @@ def logs(monkeypatch):
         log, "write_log", lambda message="", color=None: messages.append(message)
     )
     return messages
+
+
+@pytest.fixture(autouse=True)
+def no_cancel_request():
+    """Withdraws a cancel request the test made: it is shared by the process and would stop later tests' commands."""
+    yield
+    for thread in threading.enumerate():
+        if thread.name.startswith(log.THREAD_PREFIX):
+            thread.join(timeout=30)
+    log.reset_cancel()
 
 
 def write_text(path, text: str) -> None:
