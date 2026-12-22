@@ -1,5 +1,6 @@
 """Tests for src/odekake/log.py. External commands are run with the Python running the tests."""
 
+import _thread
 import os
 import re
 import signal
@@ -121,25 +122,79 @@ def is_running(pid: int) -> bool:
 
 def wait_for_line(path: Path) -> None:
     """Waits until the file has a full line, for 30 seconds at most."""
+    wait_until(lambda: path.exists() and path.read_text().endswith("\n"))
+
+
+def wait_until(condition: Callable[[], bool]) -> bool:
+    """Waits until the condition holds, for 30 seconds at most, and returns whether it does."""
     deadline = time.monotonic() + 30
-    while not (path.exists() and path.read_text().endswith("\n")):
+    while not condition():
         if time.monotonic() > deadline:
-            return
+            return False
         time.sleep(0.01)
+    return True
+
+
+def command_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith(log.THREAD_PREFIX)]
+
+
+def stop_if_running(pid: int) -> None:
+    if is_running(pid):
+        os.kill(pid, signal.SIGTERM)
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_ctrl_c_ends_the_wait_for_a_command_that_ignores_it(capture, tmp_path):
+    """The command keeps running for 60 seconds; KeyboardInterrupt must not wait for it."""
+    pid_file = tmp_path / "pid.txt"
+    code = (
+        "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); "
+        "time.sleep(60)"
+    )
+
+    def interrupt() -> None:
+        wait_for_line(pid_file)
+        _thread.interrupt_main()
+
+    thread = threading.Thread(target=interrupt)
+    thread.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            log.run(sys.executable, ["-c", code, str(pid_file)], capture=capture)
+        assert time.monotonic() - start < 10
+    finally:
+        thread.join()
+        stop_if_running(int(pid_file.read_text()))
+
+
+def test_reads_large_output_and_input_with_capture(logs):
+    """Each is larger than a pipe and than one read, so they must be handled at the same time."""
+    code = (
+        "import sys; sys.stderr.write('e' * 300_000 + '\\n'); "
+        "data = sys.stdin.read(); sys.stdout.write(data + 'end')"
+    )
+    text = "0123456789" * 30_000
+    out = log.run(sys.executable, ["-c", code], capture=True, input_text=text)
+    assert out == text + "end"
+    assert logs[1:] == ["e" * 300_000]
 
 
 class TestCancel:
     @pytest.fixture
     def cancel_when_written(self):
-        """Returns a function that requests cancel from another thread once the file has a full line."""
+        """Returns a function that requests cancel from another thread once the file has a full line
+        and the given condition holds."""
         threads: list[threading.Thread] = []
 
-        def cancel(path: Path) -> None:
+        def cancel(path: Path, ready: Callable[[], bool]) -> None:
             wait_for_line(path)
+            wait_until(ready)
             log.request_cancel()
 
-        def start(path: Path) -> None:
-            thread = threading.Thread(target=cancel, args=(path,))
+        def start(path: Path, ready: Callable[[], bool] = lambda: True) -> None:
+            thread = threading.Thread(target=cancel, args=(path, ready))
             threads.append(thread)
             thread.start()
 
@@ -238,7 +293,10 @@ class TestCancel:
         tmp_path,
         logs,
     ):
-        """A descendant that inherited the output and cannot be stopped does not keep run waiting; the reason is logged."""
+        """A descendant that inherited the output and cannot be stopped does not keep run waiting; the reason is logged.
+
+        Its output is no longer read then: it writes without end here, and would fill the memory.
+        """
         fake_taskkill(
             lambda _timeout: subprocess.CompletedProcess(
                 [], 1, "", "ERROR: Access is denied."
@@ -246,29 +304,40 @@ class TestCancel:
         )
         pid_file = tmp_path / "pid.txt"
         code = (
-            "import subprocess, sys; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-            "print(p.pid, file=open(sys.argv[1], 'w'), flush=True); "
+            "import os, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', sys.argv[2]]); "
+            "print(os.getpid(), p.pid, file=open(sys.argv[1], 'w'), flush=True); "
             + ("" if parent_ends_first else "p.wait()")
         )
-        cancel_when_written(pid_file)
+        # Ends by itself after about a minute, or when its output is closed
+        descendant = (
+            "import time\n"
+            "for _ in range(6000): print('x' * 10000, flush=True); time.sleep(0.01)"
+        )
+
+        def pids() -> list[int]:
+            return [int(pid) for pid in pid_file.read_text().split()]
+
+        cancel_when_written(
+            pid_file, lambda: not parent_ends_first or not is_running(pids()[0])
+        )
         start = time.monotonic()
         try:
             with pytest.raises(BuildCancelled):
                 log.run(
                     os.path.join(sys.base_prefix, "python.exe"),
-                    ["-c", code, str(pid_file)],
+                    ["-c", code, str(pid_file), descendant],
                     capture=capture,
                 )
             assert time.monotonic() - start < 10
-            assert is_running(int(pid_file.read_text()))
+            assert wait_until(lambda: not command_threads())
             assert re.match(
                 r"Processes started by the command may still be running \(PID \d+\): "
                 r"ERROR: Access is denied\.$",
                 logs[-1],
             )
         finally:
-            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+            stop_if_running(pids()[1])
 
     @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is on Windows only")
     def test_stops_the_command_within_the_wait_of_the_window_when_taskkill_hangs(

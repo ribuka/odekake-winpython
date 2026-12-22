@@ -1,11 +1,13 @@
 """Logging (loguru) and running external commands, which a cancel request stops."""
 
+import errno
 import os
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
-from typing import Literal, overload
+from functools import partial
+from typing import IO, Literal, overload
 
 from loguru import logger
 
@@ -32,6 +34,10 @@ THREAD_PREFIX = "odekake-command"
 # app.CLOSE_WAIT_SECONDS, or closing the window would end the process before the command is stopped.
 _TASKKILL_TIMEOUT_SECONDS = 5
 _OUTPUT_END_SECONDS = 2
+# How often run looks for Ctrl+C: on Windows, Python does not deliver it during a wait without a time limit
+_INTERRUPT_POLL_SECONDS = 0.1
+# Most characters read at a time, so that reading stops soon after abandon. Longer log lines are split.
+_READ_CHARS = 64 * 1024
 _cancel_requested = threading.Event()
 # Held while starting a command, so that a cancel request either prevents the start or sees the command
 _commands_lock = threading.Lock()
@@ -151,7 +157,7 @@ class _Command:
         self.error: Exception | None = None
 
     def abandon(self) -> None:
-        """Ends the wait of run, and stops logging the output."""
+        """Ends the wait of run, and stops reading the output: a process left running could write it forever."""
         self.abandoned = True
         self.finished.set()
 
@@ -171,29 +177,63 @@ class _Command:
         finally:
             self.finished.set()
 
+    # _start_command makes the streams used below PIPEs, so they are not None.
+
     def _capture_output(self) -> None:
-        self.stdout, stderr = self.process.communicate(self.input_text)
-        for line in stderr.splitlines():
-            self._log_line(line)
+        assert self.process.stdout is not None
+        assert self.process.stderr is not None
+        stdout: list[str] = []
+        stderr: list[str] = []
+        # Both are read at the same time: the command would wait when the pipe of one is full
+        readers = [
+            _start_thread(partial(self._collect, stream, chunks), "capture")
+            for stream, chunks in (
+                (self.process.stdout, stdout),
+                (self.process.stderr, stderr),
+            )
+        ]
+        self._write_input()
+        for reader in readers:
+            reader.join()
+        self.stdout = "".join(stdout)
+        if not self.abandoned:
+            for line in "".join(stderr).splitlines():
+                write_log(line)
+
+    def _collect(self, stream: IO[str], chunks: list[str]) -> None:
+        # Closing the stream makes a process that is left running fail to write instead of waiting forever
+        with stream:
+            while not self.abandoned and (chunk := stream.read(_READ_CHARS)):
+                chunks.append(chunk)
 
     def _log_output(self) -> None:
-        # _start_command makes stdout a PIPE, and stdin too when there is an input, so they are not None.
-        if self.input_text is not None:
-            assert self.process.stdin is not None
-            self.process.stdin.write(self.input_text)
-            self.process.stdin.close()
+        self._write_input()
         assert self.process.stdout is not None
-        for line in self.process.stdout:
-            self._log_line(line.rstrip("\r\n"))
+        while line := self.process.stdout.readline(_READ_CHARS):
+            # The log may already be that of the next build
+            if self.abandoned:
+                return
+            write_log(line.rstrip("\r\n"))
 
-    def _log_line(self, line: str) -> None:
-        # The log may already be that of the next build
-        if not self.abandoned:
-            write_log(line)
+    def _write_input(self) -> None:
+        if self.input_text is None:
+            return
+        assert self.process.stdin is not None
+        try:
+            with self.process.stdin as stdin:
+                stdin.write(self.input_text)
+        except OSError as e:
+            # The command ended without reading all of it (EINVAL on Windows); its exit code tells the result
+            if not isinstance(e, BrokenPipeError) and e.errno != errno.EINVAL:
+                raise
 
 
-def _start_thread(target: Callable[[], None], name: str) -> None:
-    threading.Thread(target=target, name=f"{THREAD_PREFIX}-{name}", daemon=True).start()
+def _start_thread(target: Callable[[], None], name: str) -> threading.Thread:
+    thread = threading.Thread(
+        target=target, name=f"{THREAD_PREFIX}-{name}", daemon=True
+    )
+    thread.start()
+    return thread
 
 
 def _stop_running_commands() -> None:
@@ -276,10 +316,13 @@ def _start_command(
 def _wait_for(command: _Command) -> None:
     """Waits until the command has finished or is abandoned. Raises the error that ended the reading."""
     try:
-        command.finished.wait()
-    except BaseException:
-        # Such as Ctrl+C: do not leave the command running
-        command.process.kill()
+        while not command.finished.wait(timeout=_INTERRUPT_POLL_SECONDS):
+            pass
+    except KeyboardInterrupt:
+        # Same as subprocess: with capture the command is killed, otherwise its output is closed
+        if command.capture:
+            command.process.kill()
+        command.abandon()
         raise
     finally:
         with _commands_lock:
@@ -331,7 +374,6 @@ def run(
         command = _start_command([file_path, *args], capture, input_text, child_env)
         _wait_for(command)
     except OSError as e:
-        # Stopping a command that is still reading its input breaks the pipe
         check_cancelled()
         raise BuildError(f"Cannot run the external command: {file_path}\n{e}") from e
     check_cancelled()
